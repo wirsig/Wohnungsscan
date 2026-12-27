@@ -1,0 +1,18 @@
+name: Wohnscan
+targets:
+  Wohnscan:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [App.swift]
+    info:
+      path: Info.plist
+      properties:
+        NSCameraUsageDescription: Kamera und LiDAR scannen deine Wohnung.
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: de.privat.wohnscan
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
