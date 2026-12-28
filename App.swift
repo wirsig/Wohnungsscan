@@ -1011,12 +1011,15 @@ func snap(_ f: inout Item, _ walls: [CapturedRoom.Surface]) {
         }
     }
 }
-final class Stage: NSObject, ObservableObject, UIGestureRecognizerDelegate {
+final class Stage: NSObject, ObservableObject {
     let view = SCNView()
     let camera = SCNNode()
     @Published var items: [Item] = []
     @Published var selected: UUID?
     @Published var walking = false
+    @Published var moving = false { didSet { sync() } }
+    let look = UIPanGestureRecognizer(), zoom = UIPinchGestureRecognizer()
+    var back: Float = 0
     var walls: [CapturedRoom.Surface] = []
     var floor: Float = -1.4
     var yaw: Float = 0.6, pitch: Float = 0.9, distance: Float = 9
@@ -1041,21 +1044,18 @@ final class Stage: NSObject, ObservableObject, UIGestureRecognizerDelegate {
         camera.camera = SCNCamera(); camera.camera?.zNear = 0.05
         scene.rootNode.addChildNode(camera)
         view.scene = scene; view.pointOfView = camera; view.autoenablesDefaultLighting = true
-        let one = UIPanGestureRecognizer(target: self, action: #selector(pan))
-        one.maximumNumberOfTouches = 1
-        let two = UIPanGestureRecognizer(target: self, action: #selector(shift))
-        two.minimumNumberOfTouches = 2
-        for g in [two, UIPinchGestureRecognizer(target: self, action: #selector(pinch)), UIRotationGestureRecognizer(target: self, action: #selector(twist))] {
-            g.delegate = self; view.addGestureRecognizer(g)
-        }
-        view.addGestureRecognizer(one)
+        look.maximumNumberOfTouches = 1
+        look.addTarget(self, action: #selector(pan)); zoom.addTarget(self, action: #selector(pinch))
+        view.addGestureRecognizer(look); view.addGestureRecognizer(zoom)
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
-        aim()
+        sync()
     }
     func aim() {
         if walking {
-            camera.simdPosition = eye
-            camera.eulerAngles = SCNVector3(pitch, yaw, 0)
+            // Rauszoomen zieht die Kamera nach hinten und oben
+            let behind = SIMD3<Float>(sin(yaw) * back, back * 0.6, cos(yaw) * back)
+            camera.simdPosition = eye + behind
+            camera.eulerAngles = SCNVector3(pitch - min(back * 0.12, 0.6), yaw, 0)
             camera.camera?.fieldOfView = zoomFov
         } else {
             let offset = SIMD3<Float>(cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw))
@@ -1064,7 +1064,21 @@ final class Stage: NSObject, ObservableObject, UIGestureRecognizerDelegate {
             camera.camera?.fieldOfView = 55
         }
     }
-    func toggleWalk() { walking.toggle(); pitch = walking ? 0 : 0.9; aim() }
+    // Übersicht: dieselbe Kamerasteuerung wie in der 3D-Vorschau
+    func sync() {
+        look.isEnabled = walking || moving
+        zoom.isEnabled = walking
+        view.allowsCameraControl = !walking && !moving
+        view.defaultCameraController.interactionMode = .orbitTurntable
+        view.defaultCameraController.target = SCNVector3(center.x, center.y, center.z)
+    }
+    func toggleWalk() {
+        walking.toggle(); moving = false; back = 0
+        pitch = walking ? 0 : 0.9
+        view.allowsCameraControl = false
+        view.pointOfView = camera
+        aim(); sync()
+    }
     func step(_ stick: CGSize) {
         guard walking, stick != .zero else { return }
         let side = Float(stick.width) / 1200, ahead = Float(-stick.height) / 1200
@@ -1094,34 +1108,31 @@ final class Stage: NSObject, ObservableObject, UIGestureRecognizerDelegate {
         view.scene?.rootNode.childNode(withName: id.uuidString, recursively: false)?.removeFromParentNode()
         view.scene?.rootNode.addChildNode(furnitureNode(items[i], floor: floor))
     }
-    @objc func tap(_ g: UITapGestureRecognizer) { selected = piece(at: g.location(in: view)) }
+    @objc func tap(_ g: UITapGestureRecognizer) {
+        if moving { return }
+        selected = piece(at: g.location(in: view))
+    }
     @objc func pinch(_ g: UIPinchGestureRecognizer) {
-        if walking { zoomFov = min(max(zoomFov / g.scale, 30), 115) }
-        else { distance = min(max(distance / Float(g.scale), 2), 30) }
-        g.scale = 1; aim()
-    }
-    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
-    @objc func twist(_ g: UIRotationGestureRecognizer) {
-        yaw += Float(g.rotation); g.rotation = 0; aim()
-    }
-    @objc func shift(_ g: UIPanGestureRecognizer) {
-        let move = g.translation(in: view); g.setTranslation(.zero, in: view)
-        if walking { return }
-        let k = distance / 800, side = -Float(move.x) * k, back = -Float(move.y) * k
-        center.x += cos(yaw) * side + sin(yaw) * back
-        center.z += -sin(yaw) * side + cos(yaw) * back
+        let change = (1 - Float(g.scale)) * 5
+        g.scale = 1
+        if change > 0 || back > 0 {
+            back = min(max(back + change, 0), 8)
+        } else {
+            zoomFov = min(max(zoomFov + CGFloat(change) * 10, 30), 75)
+        }
+        if back > 0 { zoomFov = 75 }
         aim()
     }
     func add(_ template: Item) {
         var f = template; f.id = UUID()
         f.x = walking ? eye.x - sin(yaw) * 1.5 : center.x
         f.z = walking ? eye.z - cos(yaw) * 1.5 : center.z
-        items.append(f); selected = f.id
+        items.append(f); selected = f.id; moving = false
         view.scene?.rootNode.addChildNode(furnitureNode(f, floor: floor))
     }
     func remove(_ id: UUID) {
         view.scene?.rootNode.childNode(withName: id.uuidString, recursively: false)?.removeFromParentNode()
-        items.removeAll { $0.id == id }; selected = nil
+        items.removeAll { $0.id == id }; selected = nil; moving = false
     }
     // Misst im Modell von der Bildschirmmitte aus
     func measure() {
@@ -1147,19 +1158,13 @@ final class Stage: NSObject, ObservableObject, UIGestureRecognizerDelegate {
     @objc func pan(_ g: UIPanGestureRecognizer) {
         let p = g.location(in: view), move = g.translation(in: view)
         g.setTranslation(.zero, in: view)
-        if g.state == .began {
-            dragged = selected != nil && piece(at: p) == selected ? selected : nil
-            if let id = dragged, let q = ground(p), let f = items.first(where: { $0.id == id }) { grab = SIMD2(f.x, f.z) - q }
-        }
-        if g.state == .began { vertical = nil }
-        if vertical == nil && move != .zero { vertical = abs(move.y) > abs(move.x) }
-        if let id = dragged {
-            if let q = ground(p) { change(id) { $0.x = q.x + grab.x; $0.z = q.y + grab.y } }
-            if g.state == .ended || g.state == .cancelled { change(id) { snap(&$0, walls) }; dragged = nil }
-        } else {
-            if walking || vertical == false { yaw += Float(move.x) * (walking ? 0.006 : -0.006) }
-            if walking || vertical == true { pitch += Float(move.y) * 0.005 }
-            pitch = walking ? min(max(pitch, -1.2), 1.2) : min(max(pitch, 0.15), 1.5)
+        if moving, let id = selected {
+            if g.state == .began, let q = ground(p), let f = items.first(where: { $0.id == id }) { grab = SIMD2(f.x, f.z) - q }
+            if g.state == .changed, let q = ground(p) { change(id) { $0.x = q.x + grab.x; $0.z = q.y + grab.y } }
+            if g.state == .ended { change(id) { snap(&$0, walls) } }
+        } else if walking {
+            yaw += Float(move.x) * 0.006
+            pitch = min(max(pitch + Float(move.y) * 0.005, -1.2), 1.2)
             aim()
         }
     }
@@ -1212,7 +1217,7 @@ struct StudioView: View {
                     Button(stage.from == nil ? "Startpunkt setzen" : "Endpunkt setzen") { stage.measure() }.buttonStyle(Primary())
                 }
                 if let f = stage.items.first(where: { $0.id == stage.selected }) { panel(f) }
-                else if !stage.items.isEmpty && !measuring { Text("Möbel antippen, dann ziehen").font(.footnote).padding(8).background(sand, in: Capsule()) }
+                else if !stage.items.isEmpty && !measuring { Text("Möbel antippen, dann „Verschieben“").font(.footnote).padding(8).background(sand, in: Capsule()) }
             }.padding().foregroundStyle(ink)
         }
         .onAppear { stage.load(project) }
@@ -1227,6 +1232,10 @@ struct StudioView: View {
                 Spacer()
                 Button("Drehen 15°") { stage.change(f.id) { $0.angle += .pi / 12 } }
                 Button("Entfernen", role: .destructive) { stage.remove(f.id) }
+            }
+            HStack {
+                Button(stage.moving ? "✓ Position übernehmen" : "Verschieben") { stage.moving.toggle() }
+                    .buttonStyle(Primary(fill: stage.moving ? copper : ink))
             }
             HStack {
                 Text("Höhe \(de(f.lift ?? 0)) m")
