@@ -1011,7 +1011,7 @@ func snap(_ f: inout Item, _ walls: [CapturedRoom.Surface]) {
         }
     }
 }
-final class Stage: NSObject, ObservableObject {
+final class Stage: NSObject, ObservableObject, UIGestureRecognizerDelegate {
     let view = SCNView()
     let camera = SCNNode()
     @Published var items: [Item] = []
@@ -1024,10 +1024,14 @@ final class Stage: NSObject, ObservableObject {
     var dragged: UUID?
     var zoomFov: CGFloat = 75
     var grab = SIMD2<Float>(0, 0)
+    var vertical: Bool?
+    @Published var measures: [Measure] = []
+    @Published var from: SIMD3<Float>?
+    @Published var info = ""
 
     func load(_ p: Project) {
         guard view.scene == nil else { return }
-        walls = p.structure.walls; items = p.furniture ?? []
+        walls = p.structure.walls; items = p.furniture ?? []; measures = p.measures ?? []
         floor = p.structure.floors.first?.transform.columns.3.y ?? -1.4
         let points = walls.map { SIMD3<Float>($0.transform.columns.3.x, floor, $0.transform.columns.3.z) }
         if !points.isEmpty { center = points.reduce(SIMD3<Float>(0, 0, 0), +) / Float(points.count) }
@@ -1037,8 +1041,14 @@ final class Stage: NSObject, ObservableObject {
         camera.camera = SCNCamera(); camera.camera?.zNear = 0.05
         scene.rootNode.addChildNode(camera)
         view.scene = scene; view.pointOfView = camera; view.autoenablesDefaultLighting = true
-        view.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(pan)))
-        view.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch)))
+        let one = UIPanGestureRecognizer(target: self, action: #selector(pan))
+        one.maximumNumberOfTouches = 1
+        let two = UIPanGestureRecognizer(target: self, action: #selector(shift))
+        two.minimumNumberOfTouches = 2
+        for g in [two, UIPinchGestureRecognizer(target: self, action: #selector(pinch)), UIRotationGestureRecognizer(target: self, action: #selector(twist))] {
+            g.delegate = self; view.addGestureRecognizer(g)
+        }
+        view.addGestureRecognizer(one)
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
         aim()
     }
@@ -1086,9 +1096,53 @@ final class Stage: NSObject, ObservableObject {
     }
     @objc func tap(_ g: UITapGestureRecognizer) { selected = piece(at: g.location(in: view)) }
     @objc func pinch(_ g: UIPinchGestureRecognizer) {
-        if walking { zoomFov = min(max(zoomFov / g.scale, 30), 90) }
+        if walking { zoomFov = min(max(zoomFov / g.scale, 30), 115) }
         else { distance = min(max(distance / Float(g.scale), 2), 30) }
         g.scale = 1; aim()
+    }
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+    @objc func twist(_ g: UIRotationGestureRecognizer) {
+        yaw += Float(g.rotation); g.rotation = 0; aim()
+    }
+    @objc func shift(_ g: UIPanGestureRecognizer) {
+        let move = g.translation(in: view); g.setTranslation(.zero, in: view)
+        if walking { return }
+        let k = distance / 800, side = -Float(move.x) * k, back = -Float(move.y) * k
+        center.x += cos(yaw) * side + sin(yaw) * back
+        center.z += -sin(yaw) * side + cos(yaw) * back
+        aim()
+    }
+    func add(_ template: Item) {
+        var f = template; f.id = UUID()
+        f.x = walking ? eye.x - sin(yaw) * 1.5 : center.x
+        f.z = walking ? eye.z - cos(yaw) * 1.5 : center.z
+        items.append(f); selected = f.id
+        view.scene?.rootNode.addChildNode(furnitureNode(f, floor: floor))
+    }
+    func remove(_ id: UUID) {
+        view.scene?.rootNode.childNode(withName: id.uuidString, recursively: false)?.removeFromParentNode()
+        items.removeAll { $0.id == id }; selected = nil
+    }
+    // Misst im Modell von der Bildschirmmitte aus
+    func measure() {
+        let middle = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        guard let hit = view.hitTest(middle, options: nil).first else { info = "Ziele auf Wand, Boden oder Möbel."; return }
+        let p = SIMD3<Float>(Float(hit.worldCoordinates.x), Float(hit.worldCoordinates.y), Float(hit.worldCoordinates.z))
+        mark(p)
+        guard let a = from else { from = p; info = "Jetzt den Endpunkt anpeilen."; return }
+        let m = Measure(name: "Maß \(measures.count + 1)", length: simd_distance(a, p))
+        measures.append(m); from = nil; info = "\(m.name): \(de(m.length)) m"
+        let line = SCNCylinder(radius: 0.008, height: CGFloat(m.length))
+        line.firstMaterial?.diffuse.contents = UIColor.systemTeal
+        let n = SCNNode(geometry: line)
+        n.simdPosition = (a + p) / 2
+        n.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: simd_normalize(p - a))
+        view.scene?.rootNode.addChildNode(n)
+    }
+    func mark(_ p: SIMD3<Float>) {
+        let n = SCNNode(geometry: SCNSphere(radius: 0.025))
+        n.geometry?.firstMaterial?.diffuse.contents = UIColor.systemTeal
+        n.simdPosition = p; view.scene?.rootNode.addChildNode(n)
     }
     @objc func pan(_ g: UIPanGestureRecognizer) {
         let p = g.location(in: view), move = g.translation(in: view)
@@ -1097,12 +1151,14 @@ final class Stage: NSObject, ObservableObject {
             dragged = selected != nil && piece(at: p) == selected ? selected : nil
             if let id = dragged, let q = ground(p), let f = items.first(where: { $0.id == id }) { grab = SIMD2(f.x, f.z) - q }
         }
+        if g.state == .began { vertical = nil }
+        if vertical == nil && move != .zero { vertical = abs(move.y) > abs(move.x) }
         if let id = dragged {
             if let q = ground(p) { change(id) { $0.x = q.x + grab.x; $0.z = q.y + grab.y } }
             if g.state == .ended || g.state == .cancelled { change(id) { snap(&$0, walls) }; dragged = nil }
         } else {
-            yaw += Float(move.x) * (walking ? 0.006 : -0.006)
-            pitch += Float(move.y) * 0.005
+            if walking || vertical == false { yaw += Float(move.x) * (walking ? 0.006 : -0.006) }
+            if walking || vertical == true { pitch += Float(move.y) * 0.005 }
             pitch = walking ? min(max(pitch, -1.2), 1.2) : min(max(pitch, 0.15), 1.5)
             aim()
         }
@@ -1118,33 +1174,50 @@ struct StudioView: View {
     @Environment(\.dismiss) var dismiss
     @StateObject var stage = Stage()
     @State var stick = CGSize.zero
+    @State var measuring = false
+    @State var scanning = false
+    @State var lib = library()
     let tick = Timer.publish(every: 1.0 / 30, on: .main, in: .common).autoconnect()
     var body: some View {
         ZStack {
             SCNHost(view: stage.view).ignoresSafeArea()
+            if measuring { Text("+").font(.system(size: 44)).foregroundStyle(copper).allowsHitTesting(false).frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea() }
             VStack {
                 HStack {
-                    Button("Fertig") { project.furniture = stage.items; dismiss() }.padding(10).background(sand, in: Capsule())
+                    Button("Fertig") { project.furniture = stage.items; project.measures = stage.measures; dismiss() }.padding(10).background(sand, in: Capsule())
                     Spacer()
                     Button(stage.walking ? "Übersicht" : "Begehen") { stage.toggleWalk() }.padding(10).background(sand, in: Capsule())
                 }.bold()
                 Spacer()
                 if stage.walking {
                     HStack {
+                        Spacer()
                         Circle().fill(sand.opacity(0.8)).frame(width: 110, height: 110)
                             .overlay(Circle().fill(ink).frame(width: 44, height: 44).offset(stick))
                             .gesture(DragGesture().onChanged { g in
                                 stick = CGSize(width: min(max(g.translation.width, -45), 45), height: min(max(g.translation.height, -45), 45))
                             }.onEnded { _ in stick = .zero })
-                        Spacer()
                     }
                 }
+                HStack(spacing: 10) {
+                    Menu {
+                        ForEach(lib) { t in Button(t.name) { stage.add(t) } }
+                        Button("Neues Möbel scannen", systemImage: "camera") { scanning = true }
+                    } label: { Text("+ Möbel").padding(12).background(sand, in: Capsule()) }
+                    Button(measuring ? "Messen beenden" : "Messen") { measuring.toggle(); stage.from = nil; stage.info = "" }
+                        .padding(12).background(sand, in: Capsule())
+                }.bold()
+                if measuring {
+                    if !stage.info.isEmpty { Text(stage.info).padding(8).background(sand, in: Capsule()) }
+                    Button(stage.from == nil ? "Startpunkt setzen" : "Endpunkt setzen") { stage.measure() }.buttonStyle(Primary())
+                }
                 if let f = stage.items.first(where: { $0.id == stage.selected }) { panel(f) }
-                else if !stage.items.isEmpty { Text("Möbel antippen, dann ziehen").font(.footnote).padding(8).background(sand, in: Capsule()) }
+                else if !stage.items.isEmpty && !measuring { Text("Möbel antippen, dann ziehen").font(.footnote).padding(8).background(sand, in: Capsule()) }
             }.padding().foregroundStyle(ink)
         }
         .onAppear { stage.load(project) }
         .onReceive(tick) { _ in stage.step(stick) }
+        .fullScreenCover(isPresented: $scanning) { ObjectScanView { lib = library() } }
     }
     func panel(_ f: Item) -> some View {
         let height = Binding<Float>(get: { f.lift ?? 0 }, set: { value in stage.change(f.id) { $0.lift = value } })
@@ -1153,6 +1226,7 @@ struct StudioView: View {
                 Text(f.name).bold()
                 Spacer()
                 Button("Drehen 15°") { stage.change(f.id) { $0.angle += .pi / 12 } }
+                Button("Entfernen", role: .destructive) { stage.remove(f.id) }
             }
             HStack {
                 Text("Höhe \(de(f.lift ?? 0)) m")
