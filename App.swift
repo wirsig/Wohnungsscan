@@ -4,6 +4,8 @@ import ARKit
 import SceneKit
 import simd
 import Combine
+import AVFoundation
+import UniformTypeIdentifiers
 
 @main struct WohnscanApp: App {
     var body: some Scene { WindowGroup { HomeView().preferredColorScheme(.light) } }
@@ -30,7 +32,11 @@ func de(_ v: Float, _ digits: Int = 2) -> String {
 // MARK: Daten
 struct Room: Codable, Identifiable { var id = UUID(); var name: String; var area: Float; var height: Float; var x: Float? = nil; var z: Float? = nil; var scanID: UUID? = nil
     var kind: Int? = nil; var low: Float? = nil; var under: Float? = nil
-    var living: Float { [1, 0.25, 0.5, 0.5, 0][kind ?? 0] * max(0, area - (under ?? 0) - (low ?? 0) / 2) } }
+    var living: Float {
+        let factors: [Float] = [1, 0.25, 0.5, 0.5, 0]
+        let usable: Float = area - (under ?? 0) - (low ?? 0) / 2
+        return factors[kind ?? 0] * max(0, usable)
+    } }
 struct Note: Codable, Identifiable { var id = UUID(); var x: Float; var z: Float; var text: String; var photo: Data? }
 struct Project: Codable, Identifiable {
     var id = UUID(); var title: String; var date = Date()
@@ -351,6 +357,7 @@ struct HomeView: View {
                             }.foregroundStyle(ink).modifier(Card())
                         }
                     }
+                    BackupView { projects = loadProjects() }
                 }.padding(16)
             }
             .background(sand)
@@ -440,6 +447,7 @@ struct ScanView: View {
             dark = (scanner.ar.currentFrame?.lightEstimate?.ambientIntensity ?? 1000) < 250
             if scanner.waiting, scanner.error == nil, case .normal? = scanner.ar.currentFrame?.camera.trackingState { scanner.waiting = false }
         }
+        .modifier(CameraGuard())
         .confirmationDialog("Scan verwerfen?", isPresented: $confirmCancel) {
             Button("Verwerfen", role: .destructive) { scanner.cancel(); dismiss() }
         }
@@ -475,6 +483,7 @@ struct DetailView: View {
     @State var plan: UIImage?
     @State var scene: SCNScene?
     @State var sheet: String?
+    @State var failure: String?
     @State var eye = false
     @State var yaw: Float = 0
     @State var camera: SCNNode?
@@ -503,8 +512,10 @@ struct DetailView: View {
         n.eulerAngles.y = yaw; camera = n
     }
     func store() {
-        try? JSONEncoder().encode(project).write(to: project.url("json"))
-        try? writePDF(project)
+        do {
+            try JSONEncoder().encode(project).write(to: project.url("json"), options: .atomic)
+            try writePDF(project)
+        } catch { failure = error.localizedDescription }
         plan = planImage(project)
     }
     func tab(_ text: String, _ value: Bool) -> some View {
@@ -571,6 +582,9 @@ struct DetailView: View {
         .fullScreenCover(isPresented: Binding(get: { sheet == "ar" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { MeasureView(project: $project) }
         .sheet(isPresented: Binding(get: { sheet == "woflv" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { LivingView(project: $project) }
         .sheet(isPresented: Binding(get: { sheet == "notes" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { NotesView(project: $project) }
+        .alert("Speichern fehlgeschlagen", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("OK") {}
+        } message: { Text(failure ?? "") }
         .confirmationDialog("Objekt endgültig löschen?", isPresented: $deleting) {
             Button("Löschen", role: .destructive) {
                 for e in ["json", "pdf", "usdz", "map"] { try? FileManager.default.removeItem(at: project.url(e)) }
@@ -710,7 +724,12 @@ func check(_ f: Item, _ p: Project) -> [String] {
         if best > 0.1 && best < 0.7 { out.append("Enger Durchgang: \(de(best)) m") }
     }
     let small = [f.w, f.d, f.h].sorted()
-    let blocked = s.doors.filter { !(small[0] < $0.dimensions.x - 0.02 && small[1] < $0.dimensions.y - 0.02) && !(small[1] < $0.dimensions.x - 0.02 && small[0] < $0.dimensions.y - 0.02) }
+    func fits(_ door: CapturedRoom.Surface) -> Bool {
+        let width: Float = door.dimensions.x - 0.02, height: Float = door.dimensions.y - 0.02
+        if small[0] < width && small[1] < height { return true }
+        return small[1] < width && small[0] < height
+    }
+    let blocked = s.doors.filter { !fits($0) }
     if !blocked.isEmpty { out.append("Transport: passt unzerlegt nicht durch \(blocked.count) Tür(en)") }
     let needs = ["Waschmaschine": ["Wasser", "Abfluss", "Steckdose"], "Spülmaschine": ["Wasser", "Abfluss", "Steckdose"], "Kühlschrank": ["Steckdose"], "Herd": ["Herdanschluss"]]
     for kind in needs[f.name] ?? [] where !(p.marks ?? []).contains(where: { $0.kind == kind && gap(SIMD2($0.x, $0.z)) < 1.5 }) {
@@ -740,22 +759,7 @@ struct PlannerView: View {
             ZStack {
                 Image(uiImage: planImage(project)).resizable()
                 ForEach(project.furniture ?? []) { f in
-                    let d = SIMD2(f.x, f.z) - o
-                    let px = CGFloat(simd_dot(d, ux) / simd_length_squared(ux)), py = CGFloat(simd_dot(d, uy) / simd_length_squared(uy))
-                    let scale = k / CGFloat(simd_length(ux))
-                    Rectangle().fill(copper.opacity(f.id == selected ? 0.8 : 0.45))
-                        .overlay(Text(f.name).font(.system(size: 8)))
-                        .frame(width: CGFloat(f.w) * scale, height: CGFloat(f.d) * scale)
-                        .rotationEffect(.radians(Double(f.angle - atan2(ux.y, ux.x))))
-                        .position(x: px * k, y: py * k)
-                        .gesture(DragGesture(coordinateSpace: .named("plan")).onChanged { g in
-                            selected = f.id
-                            if let i = project.furniture?.firstIndex(where: { $0.id == f.id }),
-                               let q = worldPoint(project, CGPoint(x: g.location.x / k, y: g.location.y / k)) {
-                                project.furniture?[i].x = q.x; project.furniture?[i].z = q.y
-                            }
-                        })
-                        .onTapGesture { selected = f.id }
+                    piece(f, o: o, ux: ux, uy: uy, k: k)
                 }
             }.frame(width: 340, height: 340).coordinateSpace(name: "plan")
             ScrollView(.horizontal) {
@@ -792,6 +796,28 @@ struct PlannerView: View {
             }
         }.padding(16).background(sand).foregroundStyle(ink)
     }
+    func piece(_ f: Item, o: SIMD2<Float>, ux: SIMD2<Float>, uy: SIMD2<Float>, k: CGFloat) -> some View {
+        let d = SIMD2<Float>(f.x, f.z) - o
+        let px = CGFloat(simd_dot(d, ux) / simd_length_squared(ux))
+        let py = CGFloat(simd_dot(d, uy) / simd_length_squared(uy))
+        let scale: CGFloat = k / CGFloat(simd_length(ux))
+        let turn = Double(f.angle - atan2(ux.y, ux.x))
+        let drag = DragGesture(coordinateSpace: .named("plan")).onChanged { g in
+            selected = f.id
+            let at = CGPoint(x: g.location.x / k, y: g.location.y / k)
+            if let i = project.furniture?.firstIndex(where: { $0.id == f.id }), let q = worldPoint(project, at) {
+                project.furniture?[i].x = q.x
+                project.furniture?[i].z = q.y
+            }
+        }
+        return Rectangle().fill(copper.opacity(f.id == selected ? 0.8 : 0.45))
+            .overlay(Text(f.name).font(.system(size: 8)))
+            .frame(width: CGFloat(f.w) * scale, height: CGFloat(f.d) * scale)
+            .rotationEffect(.radians(turn))
+            .position(x: px * k, y: py * k)
+            .gesture(drag)
+            .onTapGesture { selected = f.id }
+    }
     var needs: some View {
         let s = project.structure
         func area(_ l: [CapturedRoom.Surface]) -> Float { l.reduce(0) { $0 + $1.dimensions.x * $1.dimensions.y } }
@@ -813,6 +839,7 @@ struct MeasureView: View {
     @Environment(\.dismiss) var dismiss
     @State var view = ARSCNView()
     @State var ready = false
+    @State var seconds = 0
     @State var start: SIMD3<Float>?
     @State var info = "Richte die Kamera auf einen gescannten Raum."
     let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -869,7 +896,9 @@ struct MeasureView: View {
             if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { config.sceneReconstruction = .mesh }
             view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
         }
+        .modifier(CameraGuard())
         .onReceive(tick) { _ in
+            if !ready { seconds += 1; if seconds == 30 { info = "Nicht erkannt: Licht an und dort starten, wo du gescannt hast." } }
             if !ready, case .normal? = view.session.currentFrame?.camera.trackingState { ready = true; info = "Zielen und Knopf antippen." }
         }
     }
@@ -878,4 +907,67 @@ struct ARHost: UIViewRepresentable {
     let view: ARSCNView
     func makeUIView(context: Context) -> ARSCNView { view }
     func updateUIView(_ v: ARSCNView, context: Context) {}
+}
+
+struct CameraGuard: ViewModifier {
+    @State var denied = false
+    func body(content: Content) -> some View {
+        content.task { denied = !(await AVCaptureDevice.requestAccess(for: .video)) }
+            .alert("Kamera nicht erlaubt", isPresented: $denied) {
+                Button("Einstellungen öffnen") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+                Button("Später", role: .cancel) {}
+            } message: { Text("Ohne Kamera kann die App nicht scannen oder messen.") }
+    }
+}
+struct Backup: Codable { var projects: [Project]; var maps: [String: Data]; var library: [Item] }
+func makeBackup() throws -> URL {
+    let projects = loadProjects()
+    var maps: [String: Data] = [:]
+    for p in projects { maps[p.id.uuidString] = try? Data(contentsOf: p.url("map")) }
+    let url = URL.documentsDirectory.appending(path: "Sicherung.wohnscan")
+    try JSONEncoder().encode(Backup(projects: projects, maps: maps, library: library())).write(to: url, options: .atomic)
+    return url
+}
+// Vorhandene Objekte bleiben unangetastet, nur fehlende kommen dazu
+func restore(_ url: URL) throws -> Int {
+    let access = url.startAccessingSecurityScopedResource()
+    defer { if access { url.stopAccessingSecurityScopedResource() } }
+    let backup = try JSONDecoder().decode(Backup.self, from: Data(contentsOf: url))
+    var count = 0
+    for p in backup.projects where !FileManager.default.fileExists(atPath: p.url("json").path) {
+        try backup.maps[p.id.uuidString]?.write(to: p.url("map"))
+        try p.structure.export(to: p.url("usdz"))
+        try writePDF(p)
+        try JSONEncoder().encode(p).write(to: p.url("json"))
+        count += 1
+    }
+    let known = library()
+    let extra = backup.library.filter { item in !known.contains { $0.name == item.name } }
+    UserDefaults.standard.set(try JSONEncoder().encode(known + extra), forKey: "lib")
+    return count
+}
+struct BackupView: View {
+    let changed: () -> Void
+    @State var file: URL?
+    @State var importing = false
+    @State var info = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Datensicherung").font(.headline)
+            Button("Sicherung erstellen") {
+                do { file = try makeBackup(); info = "Bereit. Speichere sie außerhalb der App." }
+                catch { info = error.localizedDescription }
+            }
+            if let file { ShareLink("Sicherung in Dateien speichern", item: file) }
+            Button("Sicherung einspielen") { importing = true }
+            Text(info).font(.footnote)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).modifier(Card()).foregroundStyle(ink)
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
+            do { info = "\(try restore(result.get())) Objekt(e) wiederhergestellt"; changed() }
+            catch { info = "Fehlgeschlagen: \(error.localizedDescription)" }
+        }
+    }
 }
