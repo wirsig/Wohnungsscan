@@ -10,6 +10,8 @@ targets:
       properties:
         NSCameraUsageDescription: Kamera und LiDAR scannen deine Wohnung.
         UILaunchScreen: {}
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
     settings:
       base:
