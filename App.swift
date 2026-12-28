@@ -325,6 +325,7 @@ struct HomeView: View {
     @State var scanning = false
     @State var path: [UUID] = []
     @State var saved: UUID?
+    @State var furniture = false
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
@@ -357,6 +358,7 @@ struct HomeView: View {
                             }.foregroundStyle(ink).modifier(Card())
                         }
                     }
+                    Button("Eigene Möbel scannen") { furniture = true }.buttonStyle(Primary(fill: ink))
                     BackupView { projects = loadProjects() }
                 }.padding(16)
             }
@@ -367,6 +369,7 @@ struct HomeView: View {
             .onAppear { projects = loadProjects() }
         }
         .tint(ink)
+        .fullScreenCover(isPresented: $furniture) { ObjectScanView {} }
         .fullScreenCover(isPresented: $scanning, onDismiss: {
             projects = loadProjects()
             if let id = saved { path = [id]; saved = nil; title = "" }
@@ -500,7 +503,7 @@ struct DetailView: View {
             let n = SCNNode(geometry: SCNBox(width: CGFloat(f.w), height: CGFloat(f.h), length: CGFloat(f.d), chamferRadius: 0.03))
             n.geometry?.firstMaterial?.diffuse.contents = copperUI.withAlphaComponent(0.85)
             n.position = SCNVector3(f.x, y + f.h / 2, f.z); n.eulerAngles.y = -f.angle
-            sc.rootNode.addChildNode(n)
+            sc.rootNode.addChildNode(scanned(f, floor: y) ?? n)
         }
         scene = sc
     }
@@ -680,7 +683,7 @@ struct NotesView: View {
 }
 
 // MARK: Möbel, Markierungen, Maße
-struct Item: Codable, Identifiable { var id = UUID(); var name: String; var w: Float; var d: Float; var h: Float; var x: Float = 0; var z: Float = 0; var angle: Float = 0 }
+struct Item: Codable, Identifiable { var id = UUID(); var name: String; var w: Float; var d: Float; var h: Float; var x: Float = 0; var z: Float = 0; var angle: Float = 0; var model: String? = nil }
 struct Mark: Codable, Identifiable { var id = UUID(); var kind: String; var x: Float; var y: Float; var z: Float }
 struct Measure: Codable, Identifiable { var id = UUID(); var name: String; var length: Float }
 func library() -> [Item] {
@@ -744,6 +747,7 @@ struct PlannerView: View {
     @State var selected: UUID?
     @State var name = ""
     @State var size = ""
+    @State var scanning = false
     func add(_ template: Item) {
         var f = template; f.id = UUID()
         if let q = worldPoint(project, CGPoint(x: 180, y: 180)) { f.x = q.x; f.z = q.y }
@@ -763,7 +767,11 @@ struct PlannerView: View {
                 }
             }.frame(width: 340, height: 340).coordinateSpace(name: "plan")
             ScrollView(.horizontal) {
-                HStack { ForEach(lib) { t in Button("+ \(t.name)") { add(t) }.padding(8).background(.white, in: Capsule()) } }
+                HStack { ForEach(lib) { t in Button("+ \(t.name)") { add(t) }.padding(8).background(.white, in: Capsule())
+                    .contextMenu { Button("Aus Sammlung löschen", role: .destructive) {
+                        lib.removeAll { $0.id == t.id }
+                        UserDefaults.standard.set(try? JSONEncoder().encode(lib), forKey: "lib")
+                    } } } }
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
@@ -777,6 +785,7 @@ struct PlannerView: View {
                         if warnings.isEmpty { Text("✓ Keine Konflikte erkannt").foregroundStyle(.green) }
                         ForEach(Array(warnings.enumerated()), id: \.offset) { _, w in Text("⚠️ \(w)") }
                     }
+                    Button("Möbel mit der Kamera scannen") { scanning = true }.buttonStyle(Primary())
                     Text("Eigenes Möbel").bold()
                     TextField("Name", text: $name).textFieldStyle(.roundedBorder)
                     TextField("Breite x Tiefe x Höhe in cm, z. B. 220x95x85", text: $size).textFieldStyle(.roundedBorder)
@@ -795,6 +804,7 @@ struct PlannerView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }.padding(16).background(sand).foregroundStyle(ink)
+        .fullScreenCover(isPresented: $scanning) { ObjectScanView { lib = library() } }
     }
     func piece(_ f: Item, o: SIMD2<Float>, ux: SIMD2<Float>, uy: SIMD2<Float>, k: CGFloat) -> some View {
         let d = SIMD2<Float>(f.x, f.z) - o
@@ -909,6 +919,19 @@ struct ARHost: UIViewRepresentable {
     func updateUIView(_ v: ARSCNView, context: Context) {}
 }
 
+func scanned(_ f: Item, floor: Float) -> SCNNode? {
+    guard let file = f.model,
+          let loaded = try? SCNScene(url: URL.documentsDirectory.appending(path: file)) else { return nil }
+    let model = loaded.rootNode.clone()
+    let (lo, hi) = model.boundingBox
+    let scale = f.w / max(hi.x - lo.x, 0.001)
+    model.position = SCNVector3(-(lo.x + hi.x) / 2, -lo.y, -(lo.z + hi.z) / 2)
+    let holder = SCNNode(), sized = SCNNode()
+    sized.addChildNode(model); sized.scale = SCNVector3(scale, scale, scale)
+    holder.addChildNode(sized)
+    holder.position = SCNVector3(f.x, floor, f.z); holder.eulerAngles.y = -f.angle
+    return holder
+}
 struct CameraGuard: ViewModifier {
     @State var denied = false
     func body(content: Content) -> some View {
@@ -921,13 +944,15 @@ struct CameraGuard: ViewModifier {
             } message: { Text("Ohne Kamera kann die App nicht scannen oder messen.") }
     }
 }
-struct Backup: Codable { var projects: [Project]; var maps: [String: Data]; var library: [Item] }
+struct Backup: Codable { var projects: [Project]; var maps: [String: Data]; var library: [Item]; var models: [String: Data]? = nil }
 func makeBackup() throws -> URL {
     let projects = loadProjects()
     var maps: [String: Data] = [:]
     for p in projects { maps[p.id.uuidString] = try? Data(contentsOf: p.url("map")) }
     let url = URL.documentsDirectory.appending(path: "Sicherung.wohnscan")
-    try JSONEncoder().encode(Backup(projects: projects, maps: maps, library: library())).write(to: url, options: .atomic)
+    var models: [String: Data] = [:]
+    for file in library().compactMap(\.model) { models[file] = try? Data(contentsOf: URL.documentsDirectory.appending(path: file)) }
+    try JSONEncoder().encode(Backup(projects: projects, maps: maps, library: library(), models: models)).write(to: url, options: .atomic)
     return url
 }
 // Vorhandene Objekte bleiben unangetastet, nur fehlende kommen dazu
@@ -942,6 +967,9 @@ func restore(_ url: URL) throws -> Int {
         try writePDF(p)
         try JSONEncoder().encode(p).write(to: p.url("json"))
         count += 1
+    }
+    for (file, data) in backup.models ?? [:] {
+        try data.write(to: URL.documentsDirectory.appending(path: URL(filePath: file).lastPathComponent))
     }
     let known = library()
     let extra = backup.library.filter { item in !known.contains { $0.name == item.name } }
