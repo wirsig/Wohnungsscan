@@ -10,7 +10,7 @@ iPhone-App, um eine Wohnung bei der Besichtigung zu scannen und danach die Einri
 - 2D-Grundriss und 3D-Ansicht mit Maßen
 - Möbel platzieren, mit Warnungen und Transport-Check
 - AR-Maßband sowie Markierungen für Steckdosen, Schalter und Anschlüsse
-- Notizen mit Fotos, Bedarfsrechner, WoFlV-Rechner
+- Notizen mit Fotos, Bedarfsrechner
 - PDF- und USDZ-Export, Datensicherung
 
 ## Voraussetzungen
