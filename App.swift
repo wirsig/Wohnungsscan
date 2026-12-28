@@ -30,20 +30,13 @@ func de(_ v: Float, _ digits: Int = 2) -> String {
 }
 
 // MARK: Daten
-struct Room: Codable, Identifiable { var id = UUID(); var name: String; var area: Float; var height: Float; var x: Float? = nil; var z: Float? = nil; var scanID: UUID? = nil
-    var kind: Int? = nil; var low: Float? = nil; var under: Float? = nil
-    var living: Float {
-        let factors: [Float] = [1, 0.25, 0.5, 0.5, 0]
-        let usable: Float = area - (under ?? 0) - (low ?? 0) / 2
-        return factors[kind ?? 0] * max(0, usable)
-    } }
+struct Room: Codable, Identifiable { var id = UUID(); var name: String; var area: Float; var height: Float; var x: Float? = nil; var z: Float? = nil; var scanID: UUID? = nil }
 struct Note: Codable, Identifiable { var id = UUID(); var x: Float; var z: Float; var text: String; var photo: Data? }
 struct Project: Codable, Identifiable {
     var id = UUID(); var title: String; var date = Date()
     var rooms: [Room]; var structure: CapturedStructure
     var notes: [Note]? = nil
     var furniture: [Item]? = nil; var marks: [Mark]? = nil; var measures: [Measure]? = nil
-    var living: Float { rooms.reduce(0) { $0 + $1.living } }
     var total: Float { rooms.reduce(0) { $0 + $1.area } }
     func url(_ ext: String) -> URL { URL.documentsDirectory.appending(path: "\(id).\(ext)") }
 }
@@ -67,7 +60,7 @@ func floorArea(_ room: CapturedRoom) -> Float {
 // MARK: Grundriss (ein Zeichencode für Bildschirm und PDF)
 @discardableResult
 func drawPlan(_ walls: [CapturedRoom.Surface], _ doors: [CapturedRoom.Surface], _ windows: [CapturedRoom.Surface],
-              rooms: [Room] = [], notes: [Note] = [], marks: [Mark] = [], in rect: CGRect) -> ((CGPoint) -> SIMD2<Float>)? {
+              rooms: [Room] = [], notes: [Note] = [], marks: [Mark] = [], items: [Item] = [], in rect: CGRect) -> ((CGPoint) -> SIMD2<Float>)? {
     func ends(_ w: CapturedRoom.Surface) -> (SIMD2<Float>, SIMD2<Float>) {
         let h = w.dimensions.x / 2
         let a = w.transform * SIMD4<Float>(-h, 0, 0, 1), b = w.transform * SIMD4<Float>(h, 0, 0, 1)
@@ -98,6 +91,13 @@ func drawPlan(_ walls: [CapturedRoom.Surface], _ doors: [CapturedRoom.Surface], 
     stroke(windows, .systemBlue, 2)
     let font: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 8, weight: .semibold),
         .foregroundColor: UIColor.darkGray, .backgroundColor: UIColor.white]
+    for f in items {
+        let u = SIMD2<Float>(cos(f.angle), sin(f.angle)) * (f.w / 2), v = SIMD2<Float>(-sin(f.angle), cos(f.angle)) * (f.d / 2)
+        let m = SIMD2<Float>(f.x, f.z)
+        c.addLines(between: [map(m - u - v), map(m + u - v), map(m + u + v), map(m - u + v)]); c.closePath()
+        c.setFillColor(copperUI.withAlphaComponent(0.35).cgColor); c.setStrokeColor(copperUI.cgColor); c.setLineWidth(1)
+        c.drawPath(using: .fillStroke)
+    }
     var used: [CGRect] = []
     func label(_ text: String, _ at: CGPoint, _ attr: [NSAttributedString.Key: Any]) {
         let t = (text as NSString).size(withAttributes: attr)
@@ -139,7 +139,7 @@ func planImage(_ p: Project) -> UIImage {
     return UIGraphicsImageRenderer(size: r.size, format: format).image { _ in
         UIColor.white.setFill(); UIRectFill(r)
         let s = p.structure
-        drawPlan(s.walls, s.doors + s.openings, s.windows, rooms: p.rooms, notes: p.notes ?? [], marks: p.marks ?? [], in: r)
+        drawPlan(s.walls, s.doors + s.openings, s.windows, rooms: p.rooms, notes: p.notes ?? [], marks: p.marks ?? [], items: p.furniture ?? [], in: r)
     }
 }
 // Tippposition im 360er-Plan zurück in Raumkoordinaten
@@ -177,6 +177,7 @@ func makeScene(_ s: CapturedStructure) -> SCNScene {
     add(s.walls, UIColor(white: 0.8, alpha: 0.7), 0.05, label: true)
     add(s.doors, .brown, 0.08)
     add(s.windows, .systemBlue, 0.08)
+    add(s.floors, .darkGray, 0.01)
     return scene
 }
 func writePDF(_ p: Project) throws {
@@ -189,7 +190,7 @@ func writePDF(_ p: Project) throws {
         text(p.title, 36, 22)
         text("Grundriss · Stand \(p.date.formatted(date: .numeric, time: .omitted))", 66)
         drawPlan(p.structure.walls, p.structure.doors + p.structure.openings, p.structure.windows,
-                 rooms: p.rooms, notes: p.notes ?? [], marks: p.marks ?? [], in: CGRect(x: 40, y: 90, width: 515, height: 460))
+                 rooms: p.rooms, notes: p.notes ?? [], marks: p.marks ?? [], items: p.furniture ?? [], in: CGRect(x: 40, y: 90, width: 515, height: 460))
         var y: CGFloat = 570
         for r in p.rooms {
             if y > 760 { ctx.beginPage(); y = 40 }
@@ -197,8 +198,7 @@ func writePDF(_ p: Project) throws {
             y += 18
         }
         text("Gesamte Bodenfläche: \(de(p.total, 1)) m²", y + 8, 14)
-        text("Wohnfläche nach WoFlV (eigene Zuordnung): \(de(p.living, 1)) m²", y + 28, 14)
-        text("Circa-Angaben aus LiDAR-Scan, Zuordnung ohne Gewähr.", 800, 9)
+        text("Circa-Angaben aus LiDAR-Scan, ohne Gewähr.", 800, 9)
         for (i, n) in (p.notes ?? []).enumerated() {
             ctx.beginPage(); text("Notiz \(i + 1)", 40, 18); text(n.text, 72)
             if let d = n.photo, let img = UIImage(data: d) {
@@ -496,32 +496,12 @@ struct DetailView: View {
     @State var scene: SCNScene?
     @State var sheet: String?
     @State var failure: String?
-    @State var eye = false
-    @State var yaw: Float = 0
-    @State var camera: SCNNode?
     func refresh() {
         plan = planImage(project)
         let sc = makeScene(project.structure)
-        let r = project.rooms.first
         let y = project.structure.floors.first?.transform.columns.3.y ?? -1.4
-        let person = SCNNode(geometry: SCNCapsule(capRadius: 0.22, height: 1.75))
-        person.geometry?.firstMaterial?.diffuse.contents = copperUI
-        person.position = SCNVector3(r?.x ?? 0, y + 0.875, r?.z ?? 0); person.name = "person"
-        sc.rootNode.addChildNode(person)
-        for f in project.furniture ?? [] {
-            let n = SCNNode(geometry: SCNBox(width: CGFloat(f.w), height: CGFloat(f.h), length: CGFloat(f.d), chamferRadius: 0.03))
-            n.geometry?.firstMaterial?.diffuse.contents = copperUI.withAlphaComponent(0.85)
-            n.position = SCNVector3(f.x, y + f.h / 2, f.z); n.eulerAngles.y = -f.angle
-            sc.rootNode.addChildNode(scanned(f, floor: y) ?? n)
-        }
+        for f in project.furniture ?? [] { sc.rootNode.addChildNode(furnitureNode(f, floor: y)) }
         scene = sc
-    }
-    func look() {
-        scene?.rootNode.childNode(withName: "person", recursively: false)?.isHidden = eye
-        guard eye, let p = scene?.rootNode.childNode(withName: "person", recursively: false) else { camera = nil; return }
-        let n = SCNNode(); n.camera = SCNCamera(); n.camera?.fieldOfView = 80
-        n.position = SCNVector3(p.position.x, p.position.y + 0.72, p.position.z)
-        n.eulerAngles.y = yaw; camera = n
     }
     func store() {
         do {
@@ -549,16 +529,10 @@ struct DetailView: View {
                 Text("\(de(project.total, 1)) m² Bodenfläche · \(project.rooms.count) Räume").foregroundStyle(copper).bold()
                 HStack { tab("Grundriss", false); tab("3D mit Maßen", true) }.padding(4).background(.white, in: Capsule())
                 Group {
-                    if threeD { SceneView(scene: scene, pointOfView: camera, options: [.allowsCameraControl, .autoenablesDefaultLighting]) }
+                    if threeD { SceneView(scene: scene, options: [.allowsCameraControl, .autoenablesDefaultLighting]) }
                     else if let plan { ZoomImage(image: plan) }
                 }.frame(maxWidth: .infinity).frame(height: 360).modifier(Card())
-                if threeD {
-                    HStack {
-                        Button(eye ? "Außenansicht" : "Augenhöhe") { eye.toggle(); look() }
-                        Spacer()
-                        if eye { Button("Umsehen ↻") { yaw += .pi / 4; look() } }
-                    }.bold()
-                }
+                if threeD { Button("In 3D einrichten und begehen") { sheet = "studio" }.buttonStyle(Primary()) }
                 HStack(spacing: 10) {
                     tile("Einrichten", "sofa") { sheet = "plan" }
                     tile("Messen", "ruler") { if hasMap { sheet = "ar" } else { failure = "Für dieses Objekt gibt es keine Raumkarte." } }
@@ -583,10 +557,9 @@ struct DetailView: View {
         .toolbar {
             Menu {
                 Button("Räume ergänzen", systemImage: "plus.viewfinder") { sheet = "scan" }.disabled(!hasMap)
-                ShareLink("Exposé-PDF teilen", item: project.url("pdf"))
+                ShareLink("Grundriss als PDF teilen", item: project.url("pdf"))
                 ShareLink("3D-Modell teilen", item: project.url("usdz"))
                 Button("Namen bearbeiten", systemImage: "pencil") { editing = true }
-                Button("Wohnfläche (WoFlV)", systemImage: "percent") { sheet = "woflv" }
                 Button("Objekt löschen", systemImage: "trash", role: .destructive) { deleting = true }
             } label: { Image(systemName: "ellipsis.circle").font(.title3) }
         }
@@ -596,7 +569,7 @@ struct DetailView: View {
         }) { ScanView(title: project.title, old: project) { _ in } }
         .fullScreenCover(isPresented: Binding(get: { sheet == "plan" }, set: { if !$0 { sheet = nil } }), onDismiss: { store(); refresh() }) { PlannerView(project: $project) }
         .fullScreenCover(isPresented: Binding(get: { sheet == "ar" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { MeasureView(project: $project) }
-        .sheet(isPresented: Binding(get: { sheet == "woflv" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { LivingView(project: $project) }
+        .fullScreenCover(isPresented: Binding(get: { sheet == "studio" }, set: { if !$0 { sheet = nil } }), onDismiss: { store(); refresh() }) { StudioView(project: $project) }
         .sheet(isPresented: Binding(get: { sheet == "notes" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { NotesView(project: $project) }
         .alert("Hinweis", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") {}
@@ -614,31 +587,6 @@ struct Relocalize: UIViewRepresentable {
     let session: ARSession
     func makeUIView(context: Context) -> ARSCNView { let v = ARSCNView(); v.session = session; return v }
     func updateUIView(_ v: ARSCNView, context: Context) {}
-}
-struct LivingView: View {
-    @Binding var project: Project
-    let kinds = ["Wohnraum 100 %", "Balkon/Terrasse 25 %", "Balkon/Terrasse 50 %", "Wintergarten unbeheizt 50 %", "Zählt nicht (z. B. Keller)"]
-    func number(_ v: Binding<Float?>) -> some View {
-        TextField("0", value: v, format: .number).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).frame(width: 80)
-    }
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Wohnfläche: \(de(project.living, 1)) m²").font(.system(size: 26, weight: .bold, design: .serif))
-                Text("Dachschrägen: Trage die m² ein, die du vor Ort gemessen hast.").font(.footnote)
-                ForEach($project.rooms) { $r in
-                    VStack(alignment: .leading) {
-                        HStack { Text(r.name).bold(); Spacer(); Text("\(de(r.living, 1)) von \(de(r.area, 1)) m²") }
-                        Picker("Art", selection: Binding(get: { r.kind ?? 0 }, set: { r.kind = $0 })) {
-                            ForEach(kinds.indices, id: \.self) { Text(kinds[$0]).tag($0) }
-                        }
-                        HStack { Text("1 bis 2 m hoch"); Spacer(); number($r.low) }
-                        HStack { Text("unter 1 m hoch"); Spacer(); number($r.under) }
-                    }.modifier(Card())
-                }
-            }.padding(16)
-        }.background(sand).foregroundStyle(ink)
-    }
 }
 struct Camera: UIViewControllerRepresentable {
     @Binding var photo: Data?
@@ -696,7 +644,7 @@ struct NotesView: View {
 }
 
 // MARK: Möbel, Markierungen, Maße
-struct Item: Codable, Identifiable { var id = UUID(); var name: String; var w: Float; var d: Float; var h: Float; var x: Float = 0; var z: Float = 0; var angle: Float = 0; var model: String? = nil }
+struct Item: Codable, Identifiable { var id = UUID(); var name: String; var w: Float; var d: Float; var h: Float; var x: Float = 0; var z: Float = 0; var angle: Float = 0; var model: String? = nil; var lift: Float? = nil }
 struct Mark: Codable, Identifiable { var id = UUID(); var kind: String; var x: Float; var y: Float; var z: Float }
 struct Measure: Codable, Identifiable { var id = UUID(); var name: String; var length: Float }
 func library() -> [Item] {
@@ -724,8 +672,8 @@ func check(_ f: Item, _ p: Project) -> [String] {
     var out: [String] = []
     if (s.doors + s.openings).contains(where: { near($0, 0.6) }) { out.append("Steht vor einer Tür oder einem Durchgang") }
     let floor = s.floors.first?.transform.columns.3.y ?? -1.4
-    if s.windows.contains(where: { near($0, 0.15) && $0.transform.columns.3.y - $0.dimensions.y / 2 < floor + f.h }) { out.append("Verdeckt ein Fenster") }
-    for m in p.marks ?? [] where gap(SIMD2(m.x, m.z)) < 0.15 && m.y < floor + f.h { out.append("Verdeckt: \(m.kind)") }
+    if s.windows.contains(where: { near($0, 0.15) && $0.transform.columns.3.y - $0.dimensions.y / 2 < floor + (f.lift ?? 0) + f.h }) { out.append("Verdeckt ein Fenster") }
+    for m in p.marks ?? [] where gap(SIMD2(m.x, m.z)) < 0.15 && m.y < floor + (f.lift ?? 0) + f.h { out.append("Verdeckt: \(m.kind)") }
     // Freiraum je Seite: Strahl bis zur nächsten Wand
     for (dir, half) in [(u, f.w / 2), (-u, f.w / 2), (v, f.d / 2), (-v, f.d / 2)] {
         let start = c + dir * half
@@ -774,7 +722,7 @@ struct PlannerView: View {
         VStack(spacing: 8) {
             HStack { Text("Einrichten").font(.title2.bold()); Spacer(); Button("Fertig") { dismiss() }.bold() }
             ZStack {
-                Image(uiImage: planImage(project)).resizable()
+                Image(uiImage: planImage(bare)).resizable()
                 ForEach(project.furniture ?? []) { f in
                     piece(f, o: o, ux: ux, uy: uy, k: k)
                 }
@@ -819,6 +767,7 @@ struct PlannerView: View {
         }.padding(16).background(sand).foregroundStyle(ink)
         .fullScreenCover(isPresented: $scanning) { ObjectScanView { lib = library() } }
     }
+    var bare: Project { var p = project; p.furniture = nil; return p }
     func piece(_ f: Item, o: SIMD2<Float>, ux: SIMD2<Float>, uy: SIMD2<Float>, k: CGFloat) -> some View {
         let d = SIMD2<Float>(f.x, f.z) - o
         let px = CGFloat(simd_dot(d, ux) / simd_length_squared(ux))
@@ -831,6 +780,11 @@ struct PlannerView: View {
             if let i = project.furniture?.firstIndex(where: { $0.id == f.id }), let q = worldPoint(project, at) {
                 project.furniture?[i].x = q.x
                 project.furniture?[i].z = q.y
+            }
+        }.onEnded { _ in
+            if let i = project.furniture?.firstIndex(where: { $0.id == f.id }), var item = project.furniture?[i] {
+                snap(&item, project.structure.walls)
+                project.furniture?[i] = item
             }
         }
         return Rectangle().fill(copper.opacity(f.id == selected ? 0.8 : 0.45))
@@ -932,17 +886,20 @@ struct ARHost: UIViewRepresentable {
     func updateUIView(_ v: ARSCNView, context: Context) {}
 }
 
-func scanned(_ f: Item, floor: Float) -> SCNNode? {
-    guard let file = f.model,
-          let loaded = try? SCNScene(url: URL.documentsDirectory.appending(path: file)) else { return nil }
-    let model = loaded.rootNode.clone()
-    let (lo, hi) = model.boundingBox
-    let scale = f.w / max(hi.x - lo.x, 0.001)
-    model.position = SCNVector3(-(lo.x + hi.x) / 2, -lo.y, -(lo.z + hi.z) / 2)
-    let holder = SCNNode(), sized = SCNNode()
-    sized.addChildNode(model); sized.scale = SCNVector3(scale, scale, scale)
-    holder.addChildNode(sized)
-    holder.position = SCNVector3(f.x, floor, f.z); holder.eulerAngles.y = -f.angle
+func furnitureNode(_ f: Item, floor: Float) -> SCNNode {
+    let holder = SCNNode(); holder.name = f.id.uuidString
+    if let file = f.model, let loaded = try? SCNScene(url: URL.documentsDirectory.appending(path: file)) {
+        let model = loaded.rootNode.clone(), sized = SCNNode()
+        let (lo, hi) = model.boundingBox
+        let k = f.w / max(hi.x - lo.x, 0.001)
+        model.position = SCNVector3(-(lo.x + hi.x) / 2, -lo.y, -(lo.z + hi.z) / 2)
+        sized.addChildNode(model); sized.scale = SCNVector3(k, k, k); holder.addChildNode(sized)
+    } else {
+        let box = SCNNode(geometry: SCNBox(width: CGFloat(f.w), height: CGFloat(f.h), length: CGFloat(f.d), chamferRadius: 0.03))
+        box.geometry?.firstMaterial?.diffuse.contents = copperUI
+        box.position.y = f.h / 2; holder.addChildNode(box)
+    }
+    holder.position = SCNVector3(f.x, floor + (f.lift ?? 0), f.z); holder.eulerAngles.y = -f.angle
     return holder
 }
 struct CameraGuard: ViewModifier {
@@ -1033,5 +990,174 @@ struct IntroView: View {
             }.buttonStyle(Primary())
         }
         .padding(28).foregroundStyle(.white).background(ink.ignoresSafeArea())
+    }
+}
+
+// Dreht parallel zur Wand und schiebt bündig, wenn weniger als 20 cm fehlen
+func snap(_ f: inout Item, _ walls: [CapturedRoom.Surface]) {
+    for wall in walls {
+        let (a, b) = flat(wall), e = simd_normalize(b - a), c = SIMD2<Float>(f.x, f.z)
+        var n = SIMD2<Float>(-e.y, e.x)
+        var distance = simd_dot(c - a, n)
+        if distance < 0 { n = -n; distance = -distance }
+        let along = simd_dot(c - a, e)
+        if along < 0 || along > simd_distance(a, b) { continue }
+        let base = atan2(e.y, e.x), quarter = ((f.angle - base) / (.pi / 2)).rounded()
+        let half = Int(quarter) % 2 == 0 ? f.d / 2 : f.w / 2
+        let gap = distance - half - 0.03
+        if gap < 0.2 && gap > -0.3 {
+            f.angle = base + quarter * .pi / 2
+            f.x -= n.x * gap; f.z -= n.y * gap
+        }
+    }
+}
+final class Stage: NSObject, ObservableObject {
+    let view = SCNView()
+    let camera = SCNNode()
+    @Published var items: [Item] = []
+    @Published var selected: UUID?
+    @Published var walking = false
+    var walls: [CapturedRoom.Surface] = []
+    var floor: Float = -1.4
+    var yaw: Float = 0.6, pitch: Float = 0.9, distance: Float = 9
+    var center = SIMD3<Float>(0, 0, 0), eye = SIMD3<Float>(0, 0, 0)
+    var dragged: UUID?
+    var zoomFov: CGFloat = 75
+    var grab = SIMD2<Float>(0, 0)
+
+    func load(_ p: Project) {
+        guard view.scene == nil else { return }
+        walls = p.structure.walls; items = p.furniture ?? []
+        floor = p.structure.floors.first?.transform.columns.3.y ?? -1.4
+        let points = walls.map { SIMD3<Float>($0.transform.columns.3.x, floor, $0.transform.columns.3.z) }
+        if !points.isEmpty { center = points.reduce(SIMD3<Float>(0, 0, 0), +) / Float(points.count) }
+        eye = SIMD3(p.rooms.first?.x ?? center.x, floor + 1.6, p.rooms.first?.z ?? center.z)
+        let scene = makeScene(p.structure)
+        for f in items { scene.rootNode.addChildNode(furnitureNode(f, floor: floor)) }
+        camera.camera = SCNCamera(); camera.camera?.zNear = 0.05
+        scene.rootNode.addChildNode(camera)
+        view.scene = scene; view.pointOfView = camera; view.autoenablesDefaultLighting = true
+        view.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(pan)))
+        view.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch)))
+        view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
+        aim()
+    }
+    func aim() {
+        if walking {
+            camera.simdPosition = eye
+            camera.eulerAngles = SCNVector3(pitch, yaw, 0)
+            camera.camera?.fieldOfView = zoomFov
+        } else {
+            let offset = SIMD3<Float>(cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw))
+            camera.simdPosition = center + offset * distance
+            camera.simdLook(at: center)
+            camera.camera?.fieldOfView = 55
+        }
+    }
+    func toggleWalk() { walking.toggle(); pitch = walking ? 0 : 0.9; aim() }
+    func step(_ stick: CGSize) {
+        guard walking, stick != .zero else { return }
+        let side = Float(stick.width) / 1200, ahead = Float(-stick.height) / 1200
+        eye.x += cos(yaw) * side - sin(yaw) * ahead
+        eye.z += -sin(yaw) * side - cos(yaw) * ahead
+        aim()
+    }
+    func piece(at p: CGPoint) -> UUID? {
+        for hit in view.hitTest(p, options: [.searchMode: SCNHitTestSearchMode.all.rawValue]) {
+            var node: SCNNode? = hit.node
+            while let n = node {
+                if let name = n.name, let id = UUID(uuidString: name), items.contains(where: { $0.id == id }) { return id }
+                node = n.parent
+            }
+        }
+        return nil
+    }
+    func ground(_ p: CGPoint) -> SIMD2<Float>? {
+        let a = view.unprojectPoint(SCNVector3(Float(p.x), Float(p.y), 0))
+        let b = view.unprojectPoint(SCNVector3(Float(p.x), Float(p.y), 1))
+        let t = (floor - a.y) / (b.y - a.y)
+        return t > 0 && t < 1 ? SIMD2(a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t) : nil
+    }
+    func change(_ id: UUID, _ edit: (inout Item) -> Void) {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        edit(&items[i])
+        view.scene?.rootNode.childNode(withName: id.uuidString, recursively: false)?.removeFromParentNode()
+        view.scene?.rootNode.addChildNode(furnitureNode(items[i], floor: floor))
+    }
+    @objc func tap(_ g: UITapGestureRecognizer) { selected = piece(at: g.location(in: view)) }
+    @objc func pinch(_ g: UIPinchGestureRecognizer) {
+        if walking { zoomFov = min(max(zoomFov / g.scale, 30), 90) }
+        else { distance = min(max(distance / Float(g.scale), 2), 30) }
+        g.scale = 1; aim()
+    }
+    @objc func pan(_ g: UIPanGestureRecognizer) {
+        let p = g.location(in: view), move = g.translation(in: view)
+        g.setTranslation(.zero, in: view)
+        if g.state == .began {
+            dragged = selected != nil && piece(at: p) == selected ? selected : nil
+            if let id = dragged, let q = ground(p), let f = items.first(where: { $0.id == id }) { grab = SIMD2(f.x, f.z) - q }
+        }
+        if let id = dragged {
+            if let q = ground(p) { change(id) { $0.x = q.x + grab.x; $0.z = q.y + grab.y } }
+            if g.state == .ended || g.state == .cancelled { change(id) { snap(&$0, walls) }; dragged = nil }
+        } else {
+            yaw += Float(move.x) * (walking ? 0.006 : -0.006)
+            pitch += Float(move.y) * 0.005
+            pitch = walking ? min(max(pitch, -1.2), 1.2) : min(max(pitch, 0.15), 1.5)
+            aim()
+        }
+    }
+}
+struct SCNHost: UIViewRepresentable {
+    let view: SCNView
+    func makeUIView(context: Context) -> SCNView { view }
+    func updateUIView(_ v: SCNView, context: Context) {}
+}
+struct StudioView: View {
+    @Binding var project: Project
+    @Environment(\.dismiss) var dismiss
+    @StateObject var stage = Stage()
+    @State var stick = CGSize.zero
+    let tick = Timer.publish(every: 1.0 / 30, on: .main, in: .common).autoconnect()
+    var body: some View {
+        ZStack {
+            SCNHost(view: stage.view).ignoresSafeArea()
+            VStack {
+                HStack {
+                    Button("Fertig") { project.furniture = stage.items; dismiss() }.padding(10).background(sand, in: Capsule())
+                    Spacer()
+                    Button(stage.walking ? "Übersicht" : "Begehen") { stage.toggleWalk() }.padding(10).background(sand, in: Capsule())
+                }.bold()
+                Spacer()
+                if stage.walking {
+                    HStack {
+                        Circle().fill(sand.opacity(0.8)).frame(width: 110, height: 110)
+                            .overlay(Circle().fill(ink).frame(width: 44, height: 44).offset(stick))
+                            .gesture(DragGesture().onChanged { g in
+                                stick = CGSize(width: min(max(g.translation.width, -45), 45), height: min(max(g.translation.height, -45), 45))
+                            }.onEnded { _ in stick = .zero })
+                        Spacer()
+                    }
+                }
+                if let f = stage.items.first(where: { $0.id == stage.selected }) { panel(f) }
+                else if !stage.items.isEmpty { Text("Möbel antippen, dann ziehen").font(.footnote).padding(8).background(sand, in: Capsule()) }
+            }.padding().foregroundStyle(ink)
+        }
+        .onAppear { stage.load(project) }
+        .onReceive(tick) { _ in stage.step(stick) }
+    }
+    func panel(_ f: Item) -> some View {
+        let height = Binding<Float>(get: { f.lift ?? 0 }, set: { value in stage.change(f.id) { $0.lift = value } })
+        return VStack {
+            HStack {
+                Text(f.name).bold()
+                Spacer()
+                Button("Drehen 15°") { stage.change(f.id) { $0.angle += .pi / 12 } }
+            }
+            HStack {
+                Text("Höhe \(de(f.lift ?? 0)) m")
+                Slider(value: height, in: 0...2.5, step: 0.05)
+            }
+        }.padding(12).background(sand, in: RoundedRectangle(cornerRadius: 16))
     }
 }
