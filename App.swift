@@ -326,6 +326,8 @@ struct HomeView: View {
     @State var path: [UUID] = []
     @State var saved: UUID?
     @State var furniture = false
+    @State var backup = false
+    @AppStorage("introSeen") var introSeen = false
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
@@ -358,8 +360,6 @@ struct HomeView: View {
                             }.foregroundStyle(ink).modifier(Card())
                         }
                     }
-                    Button("Eigene Möbel scannen") { furniture = true }.buttonStyle(Primary(fill: ink))
-                    BackupView { projects = loadProjects() }
                 }.padding(16)
             }
             .background(sand)
@@ -367,9 +367,18 @@ struct HomeView: View {
                 if let p = loadProjects().first(where: { $0.id == id }) { DetailView(project: p) }
             }
             .onAppear { projects = loadProjects() }
+            .toolbar {
+                Menu {
+                    Button("Eigene Möbel scannen", systemImage: "sofa") { furniture = true }
+                    Button("Datensicherung", systemImage: "externaldrive") { backup = true }
+                    Button("Einführung ansehen", systemImage: "questionmark.circle") { introSeen = false }
+                } label: { Image(systemName: "ellipsis.circle").font(.title3) }
+            }
         }
         .tint(ink)
         .fullScreenCover(isPresented: $furniture) { ObjectScanView {} }
+        .sheet(isPresented: $backup) { ScrollView { BackupView { projects = loadProjects() }.padding() }.background(sand).presentationDetents([.medium]) }
+        .fullScreenCover(isPresented: Binding(get: { !introSeen }, set: { introSeen = !$0 })) { IntroView { introSeen = true } }
         .fullScreenCover(isPresented: $scanning, onDismiss: {
             projects = loadProjects()
             if let id = saved { path = [id]; saved = nil; title = "" }
@@ -521,6 +530,13 @@ struct DetailView: View {
         } catch { failure = error.localizedDescription }
         plan = planImage(project)
     }
+    var hasMap: Bool { FileManager.default.fileExists(atPath: project.url("map").path) }
+    func tile(_ text: String, _ icon: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) { Image(systemName: icon).font(.title2).foregroundStyle(copper); Text(text).font(.subheadline.bold()) }
+                .frame(maxWidth: .infinity).modifier(Card())
+        }
+    }
     func tab(_ text: String, _ value: Bool) -> some View {
         Button(text) { threeD = value }.font(.headline).frame(maxWidth: .infinity).padding(.vertical, 10)
             .foregroundStyle(threeD == value ? .white : ink)
@@ -543,18 +559,11 @@ struct DetailView: View {
                         if eye { Button("Umsehen ↻") { yaw += .pi / 4; look() } }
                     }.bold()
                 }
-                Text("Wohnfläche nach WoFlV: \(de(project.living, 1)) m²").bold()
-                HStack {
-                    Button("WoFlV zuordnen") { sheet = "woflv" }.buttonStyle(Primary(fill: ink))
-                    Button("Notizen & Fotos") { sheet = "notes" }.buttonStyle(Primary(fill: ink))
+                HStack(spacing: 10) {
+                    tile("Einrichten", "sofa") { sheet = "plan" }
+                    tile("Messen", "ruler") { if hasMap { sheet = "ar" } else { failure = "Für dieses Objekt gibt es keine Raumkarte." } }
+                    tile("Notizen", "camera") { sheet = "notes" }
                 }
-                HStack {
-                    Button("Einrichten & prüfen") { sheet = "plan" }.buttonStyle(Primary())
-                    Button("Messen & markieren") { sheet = "ar" }.buttonStyle(Primary())
-                        .disabled(!FileManager.default.fileExists(atPath: project.url("map").path))
-                }
-                Button("Räume ergänzen") { sheet = "scan" }.buttonStyle(Primary())
-                    .disabled(!FileManager.default.fileExists(atPath: project.url("map").path))
                 VStack(spacing: 12) {
                     ForEach($project.rooms) { $r in
                         HStack {
@@ -566,17 +575,21 @@ struct DetailView: View {
                         }
                     }
                     if editing { TextField("Adresse", text: $project.title).textFieldStyle(.roundedBorder) }
-                    Button(editing ? "Änderungen speichern" : "Namen bearbeiten") {
-                        if editing { store() }
-                        editing.toggle()
-                    }.bold()
+                    if editing { Button("Änderungen speichern") { store(); editing = false }.bold() }
                 }.modifier(Card())
-                ShareLink(item: project.url("pdf")) { Text("Exposé-PDF teilen") }.buttonStyle(Primary())
-                ShareLink(item: project.url("usdz")) { Text("3D-Modell teilen") }.buttonStyle(Primary(fill: ink))
-                Button("Objekt löschen", role: .destructive) { deleting = true }.frame(maxWidth: .infinity)
             }.padding(16).foregroundStyle(ink)
         }
         .background(sand).navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            Menu {
+                Button("Räume ergänzen", systemImage: "plus.viewfinder") { sheet = "scan" }.disabled(!hasMap)
+                ShareLink("Exposé-PDF teilen", item: project.url("pdf"))
+                ShareLink("3D-Modell teilen", item: project.url("usdz"))
+                Button("Namen bearbeiten", systemImage: "pencil") { editing = true }
+                Button("Wohnfläche (WoFlV)", systemImage: "percent") { sheet = "woflv" }
+                Button("Objekt löschen", systemImage: "trash", role: .destructive) { deleting = true }
+            } label: { Image(systemName: "ellipsis.circle").font(.title3) }
+        }
         .onAppear { refresh() }
         .fullScreenCover(isPresented: Binding(get: { sheet == "scan" }, set: { if !$0 { sheet = nil } }), onDismiss: {
             project = loadProjects().first { $0.id == project.id } ?? project; refresh()
@@ -585,7 +598,7 @@ struct DetailView: View {
         .fullScreenCover(isPresented: Binding(get: { sheet == "ar" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { MeasureView(project: $project) }
         .sheet(isPresented: Binding(get: { sheet == "woflv" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { LivingView(project: $project) }
         .sheet(isPresented: Binding(get: { sheet == "notes" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { NotesView(project: $project) }
-        .alert("Speichern fehlgeschlagen", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+        .alert("Hinweis", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") {}
         } message: { Text(failure ?? "") }
         .confirmationDialog("Objekt endgültig löschen?", isPresented: $deleting) {
@@ -997,5 +1010,28 @@ struct BackupView: View {
             do { info = "\(try restore(result.get())) Objekt(e) wiederhergestellt"; changed() }
             catch { info = "Fehlgeschlagen: \(error.localizedDescription)" }
         }
+    }
+}
+
+struct IntroView: View {
+    let done: () -> Void
+    @State var page = 0
+    let pages = [("viewfinder", "Scannen", "Licht an, Türen auf und Raum für Raum langsam abgehen."),
+                 ("sofa", "Einrichten", "Scanne deine Möbel einmal und probiere sie in jeder Wohnung aus."),
+                 ("ruler", "Prüfen", "Miss nach und markiere Steckdosen und Anschlüsse. Alle Maße sind Näherungen.")]
+    var body: some View {
+        VStack(spacing: 24) {
+            HStack { Spacer(); Button("Überspringen", action: done) }
+            Spacer()
+            Image(systemName: pages[page].0).font(.system(size: 72, weight: .light)).foregroundStyle(copper)
+            Text(pages[page].1).font(.system(size: 34, weight: .bold, design: .serif))
+            Text(pages[page].2).font(.title3).multilineTextAlignment(.center)
+            Spacer()
+            HStack { ForEach(pages.indices, id: \.self) { Capsule().fill($0 == page ? copper : .white.opacity(0.3)).frame(height: 4) } }
+            Button(page == pages.count - 1 ? "Los geht’s" : "Weiter") {
+                if page == pages.count - 1 { done() } else { withAnimation { page += 1 } }
+            }.buttonStyle(Primary())
+        }
+        .padding(28).foregroundStyle(.white).background(ink.ignoresSafeArea())
     }
 }
