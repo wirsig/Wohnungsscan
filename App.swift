@@ -28,10 +28,16 @@ func de(_ v: Float, _ digits: Int = 2) -> String {
 }
 
 // MARK: Daten
-struct Room: Codable, Identifiable { var id = UUID(); var name: String; var area: Float; var height: Float; var x: Float? = nil; var z: Float? = nil; var scanID: UUID? = nil }
+struct Room: Codable, Identifiable { var id = UUID(); var name: String; var area: Float; var height: Float; var x: Float? = nil; var z: Float? = nil; var scanID: UUID? = nil
+    var kind: Int? = nil; var low: Float? = nil; var under: Float? = nil
+    var living: Float { [1, 0.25, 0.5, 0.5, 0][kind ?? 0] * max(0, area - (under ?? 0) - (low ?? 0) / 2) } }
+struct Note: Codable, Identifiable { var id = UUID(); var x: Float; var z: Float; var text: String; var photo: Data? }
 struct Project: Codable, Identifiable {
     var id = UUID(); var title: String; var date = Date()
     var rooms: [Room]; var structure: CapturedStructure
+    var notes: [Note]? = nil
+    var furniture: [Item]? = nil; var marks: [Mark]? = nil; var measures: [Measure]? = nil
+    var living: Float { rooms.reduce(0) { $0 + $1.living } }
     var total: Float { rooms.reduce(0) { $0 + $1.area } }
     func url(_ ext: String) -> URL { URL.documentsDirectory.appending(path: "\(id).\(ext)") }
 }
@@ -53,19 +59,21 @@ func floorArea(_ room: CapturedRoom) -> Float {
 }
 
 // MARK: Grundriss (ein Zeichencode für Bildschirm und PDF)
-func drawPlan(_ s: CapturedStructure, rooms: [Room], in rect: CGRect) {
+@discardableResult
+func drawPlan(_ walls: [CapturedRoom.Surface], _ doors: [CapturedRoom.Surface], _ windows: [CapturedRoom.Surface],
+              rooms: [Room] = [], notes: [Note] = [], marks: [Mark] = [], in rect: CGRect) -> ((CGPoint) -> SIMD2<Float>)? {
     func ends(_ w: CapturedRoom.Surface) -> (SIMD2<Float>, SIMD2<Float>) {
         let h = w.dimensions.x / 2
         let a = w.transform * SIMD4<Float>(-h, 0, 0, 1), b = w.transform * SIMD4<Float>(h, 0, 0, 1)
         return (SIMD2(a.x, a.z), SIMD2(b.x, b.z))
     }
-    guard let longest = s.walls.max(by: { $0.dimensions.x < $1.dimensions.x }),
-          let c = UIGraphicsGetCurrentContext() else { return }
+    guard let longest = walls.max(by: { $0.dimensions.x < $1.dimensions.x }),
+          let c = UIGraphicsGetCurrentContext() else { return nil }
     let (p, q) = ends(longest), angle = -atan2(q.y - p.y, q.x - p.x)
     func rot(_ v: SIMD2<Float>) -> SIMD2<Float> {
         SIMD2(v.x * cos(angle) - v.y * sin(angle), v.x * sin(angle) + v.y * cos(angle))
     }
-    let pts = s.walls.flatMap { [rot(ends($0).0), rot(ends($0).1)] }
+    let pts = walls.flatMap { [rot(ends($0).0), rot(ends($0).1)] }
     let lo = pts.reduce(pts[0], simd_min), hi = pts.reduce(pts[0], simd_max)
     let size = hi - lo
     let k = min((rect.width - 60) / CGFloat(max(size.x, 0.1)), (rect.height - 60) / CGFloat(max(size.y, 0.1)))
@@ -77,11 +85,11 @@ func drawPlan(_ s: CapturedStructure, rooms: [Room], in rect: CGRect) {
         c.setStrokeColor(color.cgColor); c.setLineWidth(width)
         for w in list { c.move(to: map(ends(w).0)); c.addLine(to: map(ends(w).1)); c.strokePath() }
     }
-    stroke(s.walls, .black, 5)
-    stroke(s.doors + s.openings, .white, 7)
-    stroke(s.doors, .brown, 1.5)
-    stroke(s.windows, .white, 5)
-    stroke(s.windows, .systemBlue, 2)
+    stroke(walls, .black, 5)
+    stroke(doors, .white, 7)
+    stroke(doors, .brown, 1.5)
+    stroke(windows, .white, 5)
+    stroke(windows, .systemBlue, 2)
     let font: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 8, weight: .semibold),
         .foregroundColor: UIColor.darkGray, .backgroundColor: UIColor.white]
     var used: [CGRect] = []
@@ -99,18 +107,43 @@ func drawPlan(_ s: CapturedStructure, rooms: [Room], in rect: CGRect) {
             label("\(de(r.area, 1)) m²", CGPoint(x: p.x, y: p.y + 12), [.font: UIFont.systemFont(ofSize: 8), .foregroundColor: UIColor.darkGray])
         }
     }
-    for w in s.walls.sorted(by: { $0.dimensions.x > $1.dimensions.x }) where w.dimensions.x > 0.4 {
+    for w in walls.sorted(by: { $0.dimensions.x > $1.dimensions.x }) where w.dimensions.x > 0.4 {
         let a = map(ends(w).0), b = map(ends(w).1)
         label(de(w.dimensions.x), CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2),
               [.font: UIFont.systemFont(ofSize: 7, weight: .semibold), .foregroundColor: UIColor.darkGray, .backgroundColor: UIColor.white])
     }
+    for (i, n) in notes.enumerated() {
+        let p = map(SIMD2(n.x, n.z))
+        copperUI.setFill(); c.fillEllipse(in: CGRect(x: p.x - 8, y: p.y - 8, width: 16, height: 16))
+        ("\(i + 1)" as NSString).draw(at: CGPoint(x: p.x - 3, y: p.y - 6), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 10), .foregroundColor: UIColor.white])
+    }
+    for m in marks {
+        let p = map(SIMD2(m.x, m.z))
+        label(String(m.kind.prefix(2)), p, [.font: UIFont.boldSystemFont(ofSize: 8), .foregroundColor: UIColor.white, .backgroundColor: UIColor.systemTeal])
+    }
+    return { pt in
+        let d = SIMD2(Float((pt.x - rect.midX) / k), Float((pt.y - rect.midY) / k)) + (lo + hi) / 2
+        return SIMD2(d.x * cos(angle) + d.y * sin(angle), -d.x * sin(angle) + d.y * cos(angle))
+    }
 }
+let copperUI = UIColor(copper)
 func planImage(_ p: Project) -> UIImage {
     let r = CGRect(x: 0, y: 0, width: 360, height: 360)
     let format = UIGraphicsImageRendererFormat(); format.scale = 5
     return UIGraphicsImageRenderer(size: r.size, format: format).image { _ in
-        UIColor.white.setFill(); UIRectFill(r); drawPlan(p.structure, rooms: p.rooms, in: r)
+        UIColor.white.setFill(); UIRectFill(r)
+        let s = p.structure
+        drawPlan(s.walls, s.doors + s.openings, s.windows, rooms: p.rooms, notes: p.notes ?? [], marks: p.marks ?? [], in: r)
     }
+}
+// Tippposition im 360er-Plan zurück in Raumkoordinaten
+func worldPoint(_ p: Project, _ at: CGPoint) -> SIMD2<Float>? {
+    var result: SIMD2<Float>?
+    _ = UIGraphicsImageRenderer(size: CGSize(width: 360, height: 360)).image { _ in
+        let s = p.structure
+        result = drawPlan(s.walls, [], [], in: CGRect(x: 0, y: 0, width: 360, height: 360))?(at)
+    }
+    return result
 }
 func makeScene(_ s: CapturedStructure) -> SCNScene {
     let scene = SCNScene()
@@ -149,7 +182,8 @@ func writePDF(_ p: Project) throws {
         ctx.beginPage()
         text(p.title, 36, 22)
         text("Grundriss · Stand \(p.date.formatted(date: .numeric, time: .omitted))", 66)
-        drawPlan(p.structure, rooms: p.rooms, in: CGRect(x: 40, y: 90, width: 515, height: 460))
+        drawPlan(p.structure.walls, p.structure.doors + p.structure.openings, p.structure.windows,
+                 rooms: p.rooms, notes: p.notes ?? [], marks: p.marks ?? [], in: CGRect(x: 40, y: 90, width: 515, height: 460))
         var y: CGFloat = 570
         for r in p.rooms {
             if y > 760 { ctx.beginPage(); y = 40 }
@@ -157,7 +191,15 @@ func writePDF(_ p: Project) throws {
             y += 18
         }
         text("Gesamte Bodenfläche: \(de(p.total, 1)) m²", y + 8, 14)
-        text("Circa-Angaben aus LiDAR-Scan. Keine Wohnflächenberechnung nach WoFlV.", 800, 9)
+        text("Wohnfläche nach WoFlV (eigene Zuordnung): \(de(p.living, 1)) m²", y + 28, 14)
+        text("Circa-Angaben aus LiDAR-Scan, Zuordnung ohne Gewähr.", 800, 9)
+        for (i, n) in (p.notes ?? []).enumerated() {
+            ctx.beginPage(); text("Notiz \(i + 1)", 40, 18); text(n.text, 72)
+            if let d = n.photo, let img = UIImage(data: d) {
+                let k = min(515 / img.size.width, 650 / img.size.height)
+                img.draw(in: CGRect(x: 40, y: 110, width: img.size.width * k, height: img.size.height * k))
+            }
+        }
     }
 }
 
@@ -174,11 +216,22 @@ func writePDF(_ p: Project) throws {
     @Published var busy = false
     @Published var pending: CapturedRoom?
     @Published var error: String?
+    @Published var waiting = false
 
     override init() { super.init() }
     required init?(coder: NSCoder) { super.init() }
     func encode(with coder: NSCoder) {}
 
+    func resume(_ old: Project) {
+        captured = old.structure.rooms; rooms = old.rooms
+        guard let data = try? Data(contentsOf: old.url("map")),
+              let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data) else {
+            error = "Für dieses Objekt gibt es keine Raumkarte. Bitte abbrechen."; waiting = true; return
+        }
+        waiting = true
+        let config = ARWorldTrackingConfiguration(); config.initialWorldMap = map
+        ar.run(config, options: [.resetTracking, .removeExistingAnchors])
+    }
     func start() { error = nil; scanning = true; view.captureSession.run(configuration: .init()) }
     func finishRoom() { busy = true; view.captureSession.stop(pauseARSession: false) }
     func cancel() { discard = true; if scanning { view.captureSession.stop() }; ar.pause() }
@@ -220,20 +273,26 @@ func writePDF(_ p: Project) throws {
         }
         return result
     }
-    @MainActor func save(title: String) async -> Project? {
+    @MainActor func save(title: String, old: Project?) async -> Project? {
         busy = true; defer { busy = false }
         do {
             let s = try await StructureBuilder(options: [.beautifyObjects]).capturedStructure(from: captured)
             var named = rooms
             for i in named.indices {
-                let room = s.rooms.first { $0.identifier == named[i].scanID } ?? captured[i]
+                guard let room = s.rooms.first(where: { $0.identifier == named[i].scanID })
+                        ?? captured.first(where: { $0.identifier == named[i].scanID }) else { continue }
                 let c = room.floors.map { $0.transform.columns.3 }
                 if !c.isEmpty {
                     named[i].x = c.map(\.x).reduce(0, +) / Float(c.count)
                     named[i].z = c.map(\.z).reduce(0, +) / Float(c.count)
                 }
             }
-            let p = Project(title: title, rooms: named, structure: s)
+            var p = old ?? Project(title: title, rooms: named, structure: s)
+            p.rooms = named; p.structure = s
+            let map: ARWorldMap? = await withCheckedContinuation { done in
+                ar.getCurrentWorldMap { map, _ in done.resume(returning: map) }
+            }
+            if let map { try NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true).write(to: p.url("map")) }
             try s.export(to: p.url("usdz"))
             try writePDF(p)
             try JSONEncoder().encode(p).write(to: p.url("json"))
@@ -309,6 +368,7 @@ struct HomeView: View {
 }
 struct ScanView: View {
     let title: String
+    var old: Project? = nil
     let onSaved: (UUID) -> Void
     @Environment(\.dismiss) var dismiss
     @StateObject var scanner = Scanner()
@@ -319,23 +379,30 @@ struct ScanView: View {
     var body: some View {
         ZStack {
             CaptureView(scanner: scanner).ignoresSafeArea()
+            if scanner.waiting { Relocalize(session: scanner.ar).ignoresSafeArea() }
             VStack(spacing: 10) {
                 HStack {
                     Button("Abbrechen") { confirmCancel = true }.foregroundStyle(.white)
                         .padding(10).background(ink, in: Capsule())
                     Spacer()
-                    Text("\(scanner.rooms.count) gespeichert").foregroundStyle(.white).padding(10).background(ink, in: Capsule())
-                }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack {
-                        ForEach(scanner.rooms) { r in
-                            Text("✓ \(r.name) · \(de(r.area, 1)) m²").font(.footnote.bold()).foregroundStyle(ink)
-                                .padding(8).background(sand, in: Capsule())
-                        }
+                    if scanner.scanning && !scanner.busy {
+                        Button("Raum fertig") { scanner.finishRoom() }.bold().foregroundStyle(.white)
+                            .padding(10).background(copper, in: Capsule())
+                    } else {
+                        Text("\(scanner.rooms.count) gespeichert").foregroundStyle(.white).padding(10).background(ink, in: Capsule())
                     }
                 }
+                if scanner.scanning && dark { Text("Zu dunkel: Licht einschalten").bold().foregroundStyle(.white).padding(8).background(.red, in: Capsule()) }
                 Spacer()
+                if !scanner.scanning || scanner.busy {
                 VStack(spacing: 10) {
+                    if !scanner.captured.isEmpty && scanner.pending == nil {
+                        Image(uiImage: UIGraphicsImageRenderer(size: CGSize(width: 320, height: 200)).image { _ in
+                            let c = scanner.captured
+                            drawPlan(c.flatMap(\.walls), c.flatMap(\.doors) + c.flatMap(\.openings), c.flatMap(\.windows),
+                                     in: CGRect(x: 0, y: 0, width: 320, height: 200))
+                        }).resizable().scaledToFit().frame(height: 160).background(.white)
+                    }
                     if let e = scanner.error { Text(e).foregroundStyle(.red) }
                     if scanner.busy { ProgressView("Wird berechnet …") }
                     else if scanner.pending != nil {
@@ -355,27 +422,31 @@ struct ScanView: View {
                             .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
                         Button("Scan verwerfen") { scanner.pending = nil; name = "" }.foregroundStyle(ink)
                     }
-                    else if scanner.scanning {
-                        if dark { Text("Zu dunkel: bitte Licht einschalten").bold().foregroundStyle(.red) }
-                        Button("Raum fertig") { scanner.finishRoom() }.buttonStyle(Primary())
+                    else if scanner.waiting {
+                        Text("Richte die Kamera auf einen bereits gescannten Raum, bis die App ihn wiedererkennt.")
                     } else {
                         Button(scanner.rooms.isEmpty ? "Ersten Raum scannen" : "Nächsten Raum scannen") { scanner.start() }
                             .buttonStyle(Primary())
                         if !scanner.rooms.isEmpty {
-                            Button("Wohnung abschließen") { Task { if let p = await scanner.save(title: title) { onSaved(p.id); dismiss() } } }
+                            Button("Wohnung abschließen") { Task { if let p = await scanner.save(title: title, old: old) { onSaved(p.id); dismiss() } } }
                                 .buttonStyle(Primary(fill: ink))
                         }
                     }
                 }.padding(14).background(sand, in: RoundedRectangle(cornerRadius: 20))
+                }
             }.padding()
         }
         .onReceive(tick) { _ in
             dark = (scanner.ar.currentFrame?.lightEstimate?.ambientIntensity ?? 1000) < 250
+            if scanner.waiting, scanner.error == nil, case .normal? = scanner.ar.currentFrame?.camera.trackingState { scanner.waiting = false }
         }
         .confirmationDialog("Scan verwerfen?", isPresented: $confirmCancel) {
             Button("Verwerfen", role: .destructive) { scanner.cancel(); dismiss() }
         }
-        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+            if let old { scanner.resume(old) }
+        }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
     }
 }
@@ -403,6 +474,34 @@ struct DetailView: View {
     @State var deleting = false
     @State var plan: UIImage?
     @State var scene: SCNScene?
+    @State var sheet: String?
+    @State var eye = false
+    @State var yaw: Float = 0
+    @State var camera: SCNNode?
+    func refresh() {
+        plan = planImage(project)
+        let sc = makeScene(project.structure)
+        let r = project.rooms.first
+        let y = project.structure.floors.first?.transform.columns.3.y ?? -1.4
+        let person = SCNNode(geometry: SCNCapsule(capRadius: 0.22, height: 1.75))
+        person.geometry?.firstMaterial?.diffuse.contents = copperUI
+        person.position = SCNVector3(r?.x ?? 0, y + 0.875, r?.z ?? 0); person.name = "person"
+        sc.rootNode.addChildNode(person)
+        for f in project.furniture ?? [] {
+            let n = SCNNode(geometry: SCNBox(width: CGFloat(f.w), height: CGFloat(f.h), length: CGFloat(f.d), chamferRadius: 0.03))
+            n.geometry?.firstMaterial?.diffuse.contents = copperUI.withAlphaComponent(0.85)
+            n.position = SCNVector3(f.x, y + f.h / 2, f.z); n.eulerAngles.y = -f.angle
+            sc.rootNode.addChildNode(n)
+        }
+        scene = sc
+    }
+    func look() {
+        scene?.rootNode.childNode(withName: "person", recursively: false)?.isHidden = eye
+        guard eye, let p = scene?.rootNode.childNode(withName: "person", recursively: false) else { camera = nil; return }
+        let n = SCNNode(); n.camera = SCNCamera(); n.camera?.fieldOfView = 80
+        n.position = SCNVector3(p.position.x, p.position.y + 0.72, p.position.z)
+        n.eulerAngles.y = yaw; camera = n
+    }
     func store() {
         try? JSONEncoder().encode(project).write(to: project.url("json"))
         try? writePDF(project)
@@ -420,9 +519,28 @@ struct DetailView: View {
                 Text("\(de(project.total, 1)) m² Bodenfläche · \(project.rooms.count) Räume").foregroundStyle(copper).bold()
                 HStack { tab("Grundriss", false); tab("3D mit Maßen", true) }.padding(4).background(.white, in: Capsule())
                 Group {
-                    if threeD { SceneView(scene: scene, options: [.allowsCameraControl, .autoenablesDefaultLighting]) }
+                    if threeD { SceneView(scene: scene, pointOfView: camera, options: [.allowsCameraControl, .autoenablesDefaultLighting]) }
                     else if let plan { ZoomImage(image: plan) }
                 }.frame(maxWidth: .infinity).frame(height: 360).modifier(Card())
+                if threeD {
+                    HStack {
+                        Button(eye ? "Außenansicht" : "Augenhöhe") { eye.toggle(); look() }
+                        Spacer()
+                        if eye { Button("Umsehen ↻") { yaw += .pi / 4; look() } }
+                    }.bold()
+                }
+                Text("Wohnfläche nach WoFlV: \(de(project.living, 1)) m²").bold()
+                HStack {
+                    Button("WoFlV zuordnen") { sheet = "woflv" }.buttonStyle(Primary(fill: ink))
+                    Button("Notizen & Fotos") { sheet = "notes" }.buttonStyle(Primary(fill: ink))
+                }
+                HStack {
+                    Button("Einrichten & prüfen") { sheet = "plan" }.buttonStyle(Primary())
+                    Button("Messen & markieren") { sheet = "ar" }.buttonStyle(Primary())
+                        .disabled(!FileManager.default.fileExists(atPath: project.url("map").path))
+                }
+                Button("Räume ergänzen") { sheet = "scan" }.buttonStyle(Primary())
+                    .disabled(!FileManager.default.fileExists(atPath: project.url("map").path))
                 VStack(spacing: 12) {
                     ForEach($project.rooms) { $r in
                         HStack {
@@ -445,12 +563,319 @@ struct DetailView: View {
             }.padding(16).foregroundStyle(ink)
         }
         .background(sand).navigationBarTitleDisplayMode(.inline)
-        .onAppear { plan = planImage(project); scene = makeScene(project.structure) }
+        .onAppear { refresh() }
+        .fullScreenCover(isPresented: Binding(get: { sheet == "scan" }, set: { if !$0 { sheet = nil } }), onDismiss: {
+            project = loadProjects().first { $0.id == project.id } ?? project; refresh()
+        }) { ScanView(title: project.title, old: project) { _ in } }
+        .fullScreenCover(isPresented: Binding(get: { sheet == "plan" }, set: { if !$0 { sheet = nil } }), onDismiss: { store(); refresh() }) { PlannerView(project: $project) }
+        .fullScreenCover(isPresented: Binding(get: { sheet == "ar" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { MeasureView(project: $project) }
+        .sheet(isPresented: Binding(get: { sheet == "woflv" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { LivingView(project: $project) }
+        .sheet(isPresented: Binding(get: { sheet == "notes" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { NotesView(project: $project) }
         .confirmationDialog("Objekt endgültig löschen?", isPresented: $deleting) {
             Button("Löschen", role: .destructive) {
-                for e in ["json", "pdf", "usdz"] { try? FileManager.default.removeItem(at: project.url(e)) }
+                for e in ["json", "pdf", "usdz", "map"] { try? FileManager.default.removeItem(at: project.url(e)) }
                 dismiss()
             }
         }
     }
+}
+
+struct Relocalize: UIViewRepresentable {
+    let session: ARSession
+    func makeUIView(context: Context) -> ARSCNView { let v = ARSCNView(); v.session = session; return v }
+    func updateUIView(_ v: ARSCNView, context: Context) {}
+}
+struct LivingView: View {
+    @Binding var project: Project
+    let kinds = ["Wohnraum 100 %", "Balkon/Terrasse 25 %", "Balkon/Terrasse 50 %", "Wintergarten unbeheizt 50 %", "Zählt nicht (z. B. Keller)"]
+    func number(_ v: Binding<Float?>) -> some View {
+        TextField("0", value: v, format: .number).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).frame(width: 80)
+    }
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Wohnfläche: \(de(project.living, 1)) m²").font(.system(size: 26, weight: .bold, design: .serif))
+                Text("Dachschrägen: Trage die m² ein, die du vor Ort gemessen hast.").font(.footnote)
+                ForEach($project.rooms) { $r in
+                    VStack(alignment: .leading) {
+                        HStack { Text(r.name).bold(); Spacer(); Text("\(de(r.living, 1)) von \(de(r.area, 1)) m²") }
+                        Picker("Art", selection: Binding(get: { r.kind ?? 0 }, set: { r.kind = $0 })) {
+                            ForEach(kinds.indices, id: \.self) { Text(kinds[$0]).tag($0) }
+                        }
+                        HStack { Text("1 bis 2 m hoch"); Spacer(); number($r.low) }
+                        HStack { Text("unter 1 m hoch"); Spacer(); number($r.under) }
+                    }.modifier(Card())
+                }
+            }.padding(16)
+        }.background(sand).foregroundStyle(ink)
+    }
+}
+struct Camera: UIViewControllerRepresentable {
+    @Binding var photo: Data?
+    @Environment(\.dismiss) var dismiss
+    final class Pick: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let parent: Camera
+        init(_ parent: Camera) { self.parent = parent }
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            if let img = info[.originalImage] as? UIImage {
+                let size = CGSize(width: 1000, height: 1000 * img.size.height / img.size.width)
+                parent.photo = UIGraphicsImageRenderer(size: size).image { _ in img.draw(in: CGRect(origin: .zero, size: size)) }.jpegData(compressionQuality: 0.7)
+            }
+            parent.dismiss()
+        }
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { parent.dismiss() }
+    }
+    func makeCoordinator() -> Pick { Pick(self) }
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let p = UIImagePickerController(); p.sourceType = .camera; p.delegate = context.coordinator; return p
+    }
+    func updateUIViewController(_ c: UIImagePickerController, context: Context) {}
+}
+struct NotesView: View {
+    @Binding var project: Project
+    @State var spot: SIMD2<Float>?
+    @State var text = ""
+    @State var photo: Data?
+    @State var camera = false
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                Text("Tippe im Grundriss auf die Stelle").font(.headline)
+                Image(uiImage: planImage(project)).resizable().frame(width: 340, height: 340)
+                    .onTapGesture { at in spot = worldPoint(project, CGPoint(x: at.x * 360 / 340, y: at.y * 360 / 340)) }
+                if let p = spot {
+                    TextField("Notiz", text: $text).textFieldStyle(.roundedBorder)
+                    Button(photo == nil ? "Foto aufnehmen" : "Foto neu aufnehmen") { camera = true }.buttonStyle(Primary(fill: ink))
+                    Button("Notiz speichern") {
+                        project.notes = (project.notes ?? []) + [Note(x: p.x, z: p.y, text: text, photo: photo)]
+                        spot = nil; text = ""; photo = nil
+                    }.buttonStyle(Primary())
+                }
+                ForEach(Array((project.notes ?? []).enumerated()), id: \.element.id) { i, n in
+                    HStack {
+                        Text("\(i + 1). \(n.text)")
+                        Spacer()
+                        if let d = n.photo, let img = UIImage(data: d) { Image(uiImage: img).resizable().scaledToFit().frame(height: 60) }
+                        Button("Löschen", role: .destructive) { project.notes?.removeAll { $0.id == n.id } }
+                    }.modifier(Card())
+                }
+            }.padding(16)
+        }.background(sand).foregroundStyle(ink)
+        .fullScreenCover(isPresented: $camera) { Camera(photo: $photo).ignoresSafeArea() }
+    }
+}
+
+// MARK: Möbel, Markierungen, Maße
+struct Item: Codable, Identifiable { var id = UUID(); var name: String; var w: Float; var d: Float; var h: Float; var x: Float = 0; var z: Float = 0; var angle: Float = 0 }
+struct Mark: Codable, Identifiable { var id = UUID(); var kind: String; var x: Float; var y: Float; var z: Float }
+struct Measure: Codable, Identifiable { var id = UUID(); var name: String; var length: Float }
+func library() -> [Item] {
+    if let d = UserDefaults.standard.data(forKey: "lib"), let l = try? JSONDecoder().decode([Item].self, from: d) { return l }
+    return [Item(name: "Sofa", w: 2.2, d: 0.95, h: 0.85), Item(name: "Bett", w: 1.6, d: 2.0, h: 0.5), Item(name: "Schrank", w: 2.0, d: 0.6, h: 2.2),
+            Item(name: "Waschmaschine", w: 0.6, d: 0.6, h: 0.85), Item(name: "Kühlschrank", w: 0.6, d: 0.65, h: 1.85),
+            Item(name: "Spülmaschine", w: 0.6, d: 0.6, h: 0.82), Item(name: "Herd", w: 0.6, d: 0.6, h: 0.9)]
+}
+func flat(_ s: CapturedRoom.Surface) -> (SIMD2<Float>, SIMD2<Float>) {
+    let h = s.dimensions.x / 2
+    let a = s.transform * SIMD4<Float>(-h, 0, 0, 1), b = s.transform * SIMD4<Float>(h, 0, 0, 1)
+    return (SIMD2(a.x, a.z), SIMD2(b.x, b.z))
+}
+func check(_ f: Item, _ p: Project) -> [String] {
+    let s = p.structure
+    let u = SIMD2<Float>(cos(f.angle), sin(f.angle)), v = SIMD2<Float>(-u.y, u.x), c = SIMD2(f.x, f.z)
+    func gap(_ q: SIMD2<Float>) -> Float {
+        let d = q - c
+        return simd_length(SIMD2(max(abs(simd_dot(d, u)) - f.w / 2, 0), max(abs(simd_dot(d, v)) - f.d / 2, 0)))
+    }
+    func near(_ w: CapturedRoom.Surface, _ limit: Float) -> Bool {
+        let (a, b) = flat(w)
+        return (0...40).contains { gap(a + (b - a) * (Float($0) / 40)) < limit }
+    }
+    var out: [String] = []
+    if (s.doors + s.openings).contains(where: { near($0, 0.6) }) { out.append("Steht vor einer Tür oder einem Durchgang") }
+    let floor = s.floors.first?.transform.columns.3.y ?? -1.4
+    if s.windows.contains(where: { near($0, 0.15) && $0.transform.columns.3.y - $0.dimensions.y / 2 < floor + f.h }) { out.append("Verdeckt ein Fenster") }
+    for m in p.marks ?? [] where gap(SIMD2(m.x, m.z)) < 0.15 && m.y < floor + f.h { out.append("Verdeckt: \(m.kind)") }
+    // Freiraum je Seite: Strahl bis zur nächsten Wand
+    for (dir, half) in [(u, f.w / 2), (-u, f.w / 2), (v, f.d / 2), (-v, f.d / 2)] {
+        let start = c + dir * half
+        var best: Float = 9
+        for wall in s.walls {
+            let (a, b) = flat(wall), e = b - a, r = a - start
+            let den = dir.x * e.y - dir.y * e.x
+            if abs(den) < 0.001 { continue }
+            let t = (r.x * e.y - r.y * e.x) / den, k = (r.x * dir.y - r.y * dir.x) / den
+            if t > -0.05 && k >= 0 && k <= 1 { best = min(best, t) }
+        }
+        if best > 0.1 && best < 0.7 { out.append("Enger Durchgang: \(de(best)) m") }
+    }
+    let small = [f.w, f.d, f.h].sorted()
+    let blocked = s.doors.filter { !(small[0] < $0.dimensions.x - 0.02 && small[1] < $0.dimensions.y - 0.02) && !(small[1] < $0.dimensions.x - 0.02 && small[0] < $0.dimensions.y - 0.02) }
+    if !blocked.isEmpty { out.append("Transport: passt unzerlegt nicht durch \(blocked.count) Tür(en)") }
+    let needs = ["Waschmaschine": ["Wasser", "Abfluss", "Steckdose"], "Spülmaschine": ["Wasser", "Abfluss", "Steckdose"], "Kühlschrank": ["Steckdose"], "Herd": ["Herdanschluss"]]
+    for kind in needs[f.name] ?? [] where !(p.marks ?? []).contains(where: { $0.kind == kind && gap(SIMD2($0.x, $0.z)) < 1.5 }) {
+        out.append("\(kind) fehlt im Umkreis von 1,5 m")
+    }
+    return out
+}
+struct PlannerView: View {
+    @Binding var project: Project
+    @Environment(\.dismiss) var dismiss
+    @State var lib = library()
+    @State var selected: UUID?
+    @State var name = ""
+    @State var size = ""
+    func add(_ template: Item) {
+        var f = template; f.id = UUID()
+        if let q = worldPoint(project, CGPoint(x: 180, y: 180)) { f.x = q.x; f.z = q.y }
+        project.furniture = (project.furniture ?? []) + [f]; selected = f.id
+    }
+    var body: some View {
+        let o = worldPoint(project, .zero) ?? .zero
+        let ux = (worldPoint(project, CGPoint(x: 1, y: 0)) ?? SIMD2(1, 0)) - o
+        let uy = (worldPoint(project, CGPoint(x: 0, y: 1)) ?? SIMD2(0, 1)) - o
+        let k = CGFloat(340.0 / 360.0)
+        VStack(spacing: 8) {
+            HStack { Text("Einrichten").font(.title2.bold()); Spacer(); Button("Fertig") { dismiss() }.bold() }
+            ZStack {
+                Image(uiImage: planImage(project)).resizable()
+                ForEach(project.furniture ?? []) { f in
+                    let d = SIMD2(f.x, f.z) - o
+                    let px = CGFloat(simd_dot(d, ux) / simd_length_squared(ux)), py = CGFloat(simd_dot(d, uy) / simd_length_squared(uy))
+                    let scale = k / CGFloat(simd_length(ux))
+                    Rectangle().fill(copper.opacity(f.id == selected ? 0.8 : 0.45))
+                        .overlay(Text(f.name).font(.system(size: 8)))
+                        .frame(width: CGFloat(f.w) * scale, height: CGFloat(f.d) * scale)
+                        .rotationEffect(.radians(Double(f.angle - atan2(ux.y, ux.x))))
+                        .position(x: px * k, y: py * k)
+                        .gesture(DragGesture(coordinateSpace: .named("plan")).onChanged { g in
+                            selected = f.id
+                            if let i = project.furniture?.firstIndex(where: { $0.id == f.id }),
+                               let q = worldPoint(project, CGPoint(x: g.location.x / k, y: g.location.y / k)) {
+                                project.furniture?[i].x = q.x; project.furniture?[i].z = q.y
+                            }
+                        })
+                        .onTapGesture { selected = f.id }
+                }
+            }.frame(width: 340, height: 340).coordinateSpace(name: "plan")
+            ScrollView(.horizontal) {
+                HStack { ForEach(lib) { t in Button("+ \(t.name)") { add(t) }.padding(8).background(.white, in: Capsule()) } }
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let i = project.furniture?.firstIndex(where: { $0.id == selected }), let f = project.furniture?[i] {
+                        HStack {
+                            Text(f.name).bold(); Spacer()
+                            Button("Drehen 15°") { project.furniture?[i].angle += .pi / 12 }
+                            Button("Entfernen", role: .destructive) { selected = nil; project.furniture?.removeAll { $0.id == f.id } }
+                        }
+                        let warnings = check(f, project)
+                        if warnings.isEmpty { Text("✓ Keine Konflikte erkannt").foregroundStyle(.green) }
+                        ForEach(Array(warnings.enumerated()), id: \.offset) { _, w in Text("⚠️ \(w)") }
+                    }
+                    Text("Eigenes Möbel").bold()
+                    TextField("Name", text: $name).textFieldStyle(.roundedBorder)
+                    TextField("Breite x Tiefe x Höhe in cm, z. B. 220x95x85", text: $size).textFieldStyle(.roundedBorder)
+                    Button("Speichern und platzieren") {
+                        let n = size.lowercased().split(separator: "x").compactMap { Float($0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")) }
+                        guard n.count == 3, !name.isEmpty else { return }
+                        let t = Item(name: name, w: n[0] / 100, d: n[1] / 100, h: n[2] / 100)
+                        lib.append(t); UserDefaults.standard.set(try? JSONEncoder().encode(lib), forKey: "lib")
+                        add(t); name = ""; size = ""
+                    }.buttonStyle(Primary(fill: ink))
+                    needs
+                    ForEach(project.measures ?? []) { m in
+                        let fits = lib.filter { $0.w <= m.length }.map(\.name).joined(separator: ", ")
+                        Text("\(m.name): \(de(m.length)) m. Breite passt: \(fits.isEmpty ? "nichts" : fits)").font(.footnote)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }.padding(16).background(sand).foregroundStyle(ink)
+    }
+    var needs: some View {
+        let s = project.structure
+        func area(_ l: [CapturedRoom.Surface]) -> Float { l.reduce(0) { $0 + $1.dimensions.x * $1.dimensions.y } }
+        let wall = max(0, area(s.walls) - area(s.doors) - area(s.windows) - area(s.openings))
+        let floor = s.floors.first?.transform.columns.3.y ?? -1.4
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("Bedarf (circa)").bold()
+            Text("Wandfarbe, 2 Anstriche: \(de(wall * 2 / 7, 1)) l bei 7 m²/l")
+            Text("Bodenbelag mit 10 % Verschnitt: \(de(project.total * 1.1, 1)) m²")
+            ForEach(Array(s.windows.enumerated()), id: \.offset) { i, w in
+                Text("Vorhang Fenster \(i + 1): \(de(w.dimensions.x * 2)) m Stoffbreite, \(de(w.transform.columns.3.y + w.dimensions.y / 2 - floor)) m lang")
+            }
+        }
+    }
+}
+// MARK: Messen und Markieren in AR
+struct MeasureView: View {
+    @Binding var project: Project
+    @Environment(\.dismiss) var dismiss
+    @State var view = ARSCNView()
+    @State var ready = false
+    @State var start: SIMD3<Float>?
+    @State var info = "Richte die Kamera auf einen gescannten Raum."
+    let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    func target() -> SIMD3<Float>? {
+        guard let frame = view.session.currentFrame else { return nil }
+        let q = frame.raycastQuery(from: CGPoint(x: 0.5, y: 0.5), allowing: .estimatedPlane, alignment: .any)
+        guard let c = view.session.raycast(q).first?.worldTransform.columns.3 else { info = "Keine Fläche erkannt, geh etwas näher."; return nil }
+        return SIMD3(c.x, c.y, c.z)
+    }
+    func dot(_ p: SIMD3<Float>) {
+        let n = SCNNode(geometry: SCNSphere(radius: 0.015))
+        n.geometry?.firstMaterial?.diffuse.contents = UIColor.systemTeal
+        n.simdPosition = p; view.scene.rootNode.addChildNode(n)
+    }
+    var body: some View {
+        ZStack {
+            ARHost(view: view).ignoresSafeArea()
+            Text("+").font(.system(size: 44)).foregroundStyle(.white)
+            VStack {
+                HStack { Button("Fertig") { view.session.pause(); dismiss() }.bold(); Spacer() }
+                Text(info).padding(8).background(sand, in: Capsule())
+                Spacer()
+                if ready {
+                    Button(start == nil ? "Maßband: Start setzen" : "Ende setzen") {
+                        guard let p = target() else { return }
+                        dot(p)
+                        if let a = start {
+                            let m = Measure(name: "Maß \((project.measures?.count ?? 0) + 1)", length: simd_distance(a, p))
+                            project.measures = (project.measures ?? []) + [m]
+                            info = "\(m.name): \(de(m.length)) m"; start = nil
+                        } else { start = p }
+                    }.buttonStyle(Primary())
+                    ScrollView(.horizontal) {
+                        HStack {
+                            ForEach(["Steckdose", "Schalter", "Wasser", "Abfluss", "Herdanschluss"], id: \.self) { kind in
+                                Button(kind) {
+                                    guard let p = target() else { return }
+                                    dot(p)
+                                    project.marks = (project.marks ?? []) + [Mark(kind: kind, x: p.x, y: p.y, z: p.z)]
+                                    info = "\(kind) gespeichert"
+                                }.padding(10).background(sand, in: Capsule())
+                            }
+                        }
+                    }
+                    Button("Letzte Markierung löschen") { _ = project.marks?.popLast() }.foregroundStyle(.white)
+                }
+            }.padding().foregroundStyle(ink)
+        }
+        .onAppear {
+            guard let data = try? Data(contentsOf: project.url("map")),
+                  let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data) else { info = "Keine Raumkarte vorhanden."; return }
+            let config = ARWorldTrackingConfiguration()
+            config.initialWorldMap = map; config.planeDetection = [.horizontal, .vertical]
+            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { config.sceneReconstruction = .mesh }
+            view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        }
+        .onReceive(tick) { _ in
+            if !ready, case .normal? = view.session.currentFrame?.camera.trackingState { ready = true; info = "Zielen und Knopf antippen." }
+        }
+    }
+}
+struct ARHost: UIViewRepresentable {
+    let view: ARSCNView
+    func makeUIView(context: Context) -> ARSCNView { view }
+    func updateUIView(_ v: ARSCNView, context: Context) {}
 }
