@@ -36,6 +36,8 @@ struct Project: Codable, Identifiable {
     var id = UUID(); var title: String; var date = Date()
     var rooms: [Room]; var structure: CapturedStructure
     var notes: [Note]? = nil
+    var seen: [UUID]? = nil; var hideDetected: Bool? = nil
+    var shown: [Item] { (furniture ?? []).filter { !(hideDetected == true && $0.detected == true) } }
     var furniture: [Item]? = nil; var marks: [Mark]? = nil; var measures: [Measure]? = nil
     var total: Float { rooms.reduce(0) { $0 + $1.area } }
     func url(_ ext: String) -> URL { URL.documentsDirectory.appending(path: "\(id).\(ext)") }
@@ -95,7 +97,8 @@ func drawPlan(_ walls: [CapturedRoom.Surface], _ doors: [CapturedRoom.Surface], 
         let u = SIMD2<Float>(cos(f.angle), sin(f.angle)) * (f.w / 2), v = SIMD2<Float>(-sin(f.angle), cos(f.angle)) * (f.d / 2)
         let m = SIMD2<Float>(f.x, f.z)
         c.addLines(between: [map(m - u - v), map(m + u - v), map(m + u + v), map(m - u + v)]); c.closePath()
-        c.setFillColor(copperUI.withAlphaComponent(0.35).cgColor); c.setStrokeColor(copperUI.cgColor); c.setLineWidth(1)
+        let tint = f.detected == true ? UIColor.gray : copperUI
+        c.setFillColor(tint.withAlphaComponent(0.35).cgColor); c.setStrokeColor(tint.cgColor); c.setLineWidth(1)
         c.drawPath(using: .fillStroke)
     }
     var used: [CGRect] = []
@@ -139,7 +142,7 @@ func planImage(_ p: Project) -> UIImage {
     return UIGraphicsImageRenderer(size: r.size, format: format).image { _ in
         UIColor.white.setFill(); UIRectFill(r)
         let s = p.structure
-        drawPlan(s.walls, s.doors + s.openings, s.windows, rooms: p.rooms, notes: p.notes ?? [], marks: p.marks ?? [], items: p.furniture ?? [], in: r)
+        drawPlan(s.walls, s.doors + s.openings, s.windows, rooms: p.rooms, notes: p.notes ?? [], marks: p.marks ?? [], items: p.shown, in: r)
     }
 }
 // Tippposition im 360er-Plan zurück in Raumkoordinaten
@@ -190,7 +193,7 @@ func writePDF(_ p: Project) throws {
         text(p.title, 36, 22)
         text("Grundriss · Stand \(p.date.formatted(date: .numeric, time: .omitted))", 66)
         drawPlan(p.structure.walls, p.structure.doors + p.structure.openings, p.structure.windows,
-                 rooms: p.rooms, notes: p.notes ?? [], marks: p.marks ?? [], items: p.furniture ?? [], in: CGRect(x: 40, y: 90, width: 515, height: 460))
+                 rooms: p.rooms, notes: p.notes ?? [], marks: p.marks ?? [], items: p.shown, in: CGRect(x: 40, y: 90, width: 515, height: 460))
         var y: CGFloat = 570
         for r in p.rooms {
             if y > 760 { ctx.beginPage(); y = 40 }
@@ -369,14 +372,14 @@ struct HomeView: View {
             .onAppear { projects = loadProjects() }
             .toolbar {
                 Menu {
-                    Button("Eigene Möbel scannen", systemImage: "sofa") { furniture = true }
+                    Button("Meine Möbel", systemImage: "sofa") { furniture = true }
                     Button("Datensicherung", systemImage: "externaldrive") { backup = true }
                     Button("Einführung ansehen", systemImage: "questionmark.circle") { introSeen = false }
                 } label: { Image(systemName: "ellipsis.circle").font(.title3) }
             }
         }
         .tint(ink)
-        .fullScreenCover(isPresented: $furniture) { ObjectScanView {} }
+        .fullScreenCover(isPresented: $furniture) { MyFurnitureView() }
         .sheet(isPresented: $backup) { ScrollView { BackupView { projects = loadProjects() }.padding() }.background(sand).presentationDetents([.medium]) }
         .fullScreenCover(isPresented: Binding(get: { !introSeen }, set: { introSeen = !$0 })) { IntroView { introSeen = true } }
         .fullScreenCover(isPresented: $scanning, onDismiss: {
@@ -495,12 +498,31 @@ struct DetailView: View {
     @State var plan: UIImage?
     @State var scene: SCNScene?
     @State var sheet: String?
+    @State var choosing = false
     @State var failure: String?
+    // Jedes erkannte Objekt wird genau einmal übernommen, Gelöschtes bleibt gelöscht
+    func importObjects() {
+        let floor = project.structure.floors.first?.transform.columns.3.y ?? -1.4
+        let seen = Set(project.seen ?? [])
+        let fresh = project.structure.objects.filter { !seen.contains($0.identifier) }
+        if fresh.isEmpty { return }
+        for o in fresh {
+            let t = o.transform, size = o.dimensions
+            var item = Item(name: germanName(o.category), w: size.x, d: size.z, h: size.y)
+            item.id = o.identifier; item.detected = true
+            item.x = t.columns.3.x; item.z = t.columns.3.z
+            item.angle = atan2(t.columns.0.z, t.columns.0.x)
+            item.lift = max(0, t.columns.3.y - size.y / 2 - floor)
+            project.furniture = (project.furniture ?? []) + [item]
+        }
+        project.seen = Array(seen) + fresh.map(\.identifier)
+        store()
+    }
     func refresh() {
         plan = planImage(project)
         let sc = makeScene(project.structure)
         let y = project.structure.floors.first?.transform.columns.3.y ?? -1.4
-        for f in project.furniture ?? [] { sc.rootNode.addChildNode(furnitureNode(f, floor: y)) }
+        for f in project.shown { sc.rootNode.addChildNode(furnitureNode(f, floor: y)) }
         scene = sc
     }
     func store() {
@@ -535,7 +557,7 @@ struct DetailView: View {
                 if threeD { Button("In 3D einrichten und begehen") { sheet = "studio" }.buttonStyle(Primary()) }
                 HStack(spacing: 10) {
                     tile("Einrichten", "sofa") { sheet = "plan" }
-                    tile("Messen", "ruler") { if hasMap { sheet = "ar" } else { failure = "Für dieses Objekt gibt es keine Raumkarte." } }
+                    tile("Messen", "ruler") { choosing = true }
                     tile("Notizen", "camera") { sheet = "notes" }
                 }
                 VStack(spacing: 12) {
@@ -559,21 +581,28 @@ struct DetailView: View {
                 Button("Räume ergänzen", systemImage: "plus.viewfinder") { sheet = "scan" }.disabled(!hasMap)
                 ShareLink("Grundriss als PDF teilen", item: project.url("pdf"))
                 ShareLink("3D-Modell teilen", item: project.url("usdz"))
+                Button(project.hideDetected == true ? "Erkannte Möbel zeigen" : "Erkannte Möbel ausblenden", systemImage: "eye") {
+                    project.hideDetected = !(project.hideDetected ?? false); store(); refresh()
+                }
                 Button("Namen bearbeiten", systemImage: "pencil") { editing = true }
                 Button("Objekt löschen", systemImage: "trash", role: .destructive) { deleting = true }
             } label: { Image(systemName: "ellipsis.circle").font(.title3) }
         }
-        .onAppear { refresh() }
+        .onAppear { importObjects(); refresh() }
         .fullScreenCover(isPresented: Binding(get: { sheet == "scan" }, set: { if !$0 { sheet = nil } }), onDismiss: {
-            project = loadProjects().first { $0.id == project.id } ?? project; refresh()
+            project = loadProjects().first { $0.id == project.id } ?? project; importObjects(); refresh()
         }) { ScanView(title: project.title, old: project) { _ in } }
         .fullScreenCover(isPresented: Binding(get: { sheet == "plan" }, set: { if !$0 { sheet = nil } }), onDismiss: { store(); refresh() }) { PlannerView(project: $project) }
         .fullScreenCover(isPresented: Binding(get: { sheet == "ar" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { MeasureView(project: $project) }
-        .fullScreenCover(isPresented: Binding(get: { sheet == "studio" }, set: { if !$0 { sheet = nil } }), onDismiss: { store(); refresh() }) { StudioView(project: $project) }
+        .fullScreenCover(isPresented: Binding(get: { sheet == "studio" || sheet == "measure" }, set: { if !$0 { sheet = nil } }), onDismiss: { store(); refresh() }) { StudioView(project: $project, startMeasuring: sheet == "measure") }
         .sheet(isPresented: Binding(get: { sheet == "notes" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { NotesView(project: $project) }
         .alert("Hinweis", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") {}
         } message: { Text(failure ?? "") }
+        .confirmationDialog("Wie möchtest du messen?", isPresented: $choosing, titleVisibility: .visible) {
+            Button("Im 3D-Modell") { sheet = "measure" }
+            if hasMap { Button("Mit Kamera, nur vor Ort") { sheet = "ar" } }
+        } message: { Text("Die Kamera funktioniert nur in der gescannten Wohnung.") }
         .confirmationDialog("Objekt endgültig löschen?", isPresented: $deleting) {
             Button("Löschen", role: .destructive) {
                 for e in ["json", "pdf", "usdz", "map"] { try? FileManager.default.removeItem(at: project.url(e)) }
@@ -644,7 +673,7 @@ struct NotesView: View {
 }
 
 // MARK: Möbel, Markierungen, Maße
-struct Item: Codable, Identifiable { var id = UUID(); var name: String; var w: Float; var d: Float; var h: Float; var x: Float = 0; var z: Float = 0; var angle: Float = 0; var model: String? = nil; var lift: Float? = nil }
+struct Item: Codable, Identifiable { var id = UUID(); var name: String; var w: Float; var d: Float; var h: Float; var x: Float = 0; var z: Float = 0; var angle: Float = 0; var model: String? = nil; var lift: Float? = nil; var detected: Bool? = nil }
 struct Mark: Codable, Identifiable { var id = UUID(); var kind: String; var x: Float; var y: Float; var z: Float }
 struct Measure: Codable, Identifiable { var id = UUID(); var name: String; var length: Float }
 func library() -> [Item] {
@@ -723,7 +752,7 @@ struct PlannerView: View {
             HStack { Text("Einrichten").font(.title2.bold()); Spacer(); Button("Fertig") { dismiss() }.bold() }
             ZStack {
                 Image(uiImage: planImage(bare)).resizable()
-                ForEach(project.furniture ?? []) { f in
+                ForEach(project.shown) { f in
                     piece(f, o: o, ux: ux, uy: uy, k: k)
                 }
             }.frame(width: 340, height: 340).coordinateSpace(name: "plan")
@@ -742,6 +771,8 @@ struct PlannerView: View {
                             Button("Drehen 15°") { project.furniture?[i].angle += .pi / 12 }
                             Button("Entfernen", role: .destructive) { selected = nil; project.furniture?.removeAll { $0.id == f.id } }
                         }
+                        Text(dimensionText(f)).font(.footnote)
+                        if f.detected == true { Button("Zu „Meine Möbel“ hinzufügen") { keep(f); lib = library() }.disabled(lib.contains { $0.id == f.id }) }
                         let warnings = check(f, project)
                         if warnings.isEmpty { Text("✓ Keine Konflikte erkannt").foregroundStyle(.green) }
                         ForEach(Array(warnings.enumerated()), id: \.offset) { _, w in Text("⚠️ \(w)") }
@@ -787,7 +818,7 @@ struct PlannerView: View {
                 project.furniture?[i] = item
             }
         }
-        return Rectangle().fill(copper.opacity(f.id == selected ? 0.8 : 0.45))
+        return Rectangle().fill((f.detected == true ? Color.gray : copper).opacity(f.id == selected ? 0.8 : 0.45))
             .overlay(Text(f.name).font(.system(size: 8)))
             .frame(width: CGFloat(f.w) * scale, height: CGFloat(f.d) * scale)
             .rotationEffect(.radians(turn))
@@ -891,12 +922,11 @@ func furnitureNode(_ f: Item, floor: Float) -> SCNNode {
     if let file = f.model, let loaded = try? SCNScene(url: URL.documentsDirectory.appending(path: file)) {
         let model = loaded.rootNode.clone(), sized = SCNNode()
         let (lo, hi) = model.boundingBox
-        let k = f.w / max(hi.x - lo.x, 0.001)
-        model.position = SCNVector3(-(lo.x + hi.x) / 2, -lo.y, -(lo.z + hi.z) / 2)
-        sized.addChildNode(model); sized.scale = SCNVector3(k, k, k); holder.addChildNode(sized)
+                model.position = SCNVector3(-(lo.x + hi.x) / 2, -lo.y, -(lo.z + hi.z) / 2)
+        sized.addChildNode(model); sized.scale = SCNVector3(f.w / max(hi.x - lo.x, 0.001), f.h / max(hi.y - lo.y, 0.001), f.d / max(hi.z - lo.z, 0.001)); holder.addChildNode(sized)
     } else {
         let box = SCNNode(geometry: SCNBox(width: CGFloat(f.w), height: CGFloat(f.h), length: CGFloat(f.d), chamferRadius: 0.03))
-        box.geometry?.firstMaterial?.diffuse.contents = copperUI
+        box.geometry?.firstMaterial?.diffuse.contents = f.detected == true ? UIColor.gray : copperUI
         box.position.y = f.h / 2; holder.addChildNode(box)
     }
     holder.position = SCNVector3(f.x, floor + (f.lift ?? 0), f.z); holder.eulerAngles.y = -f.angle
@@ -1031,7 +1061,7 @@ final class Stage: NSObject, ObservableObject {
 
     func load(_ p: Project) {
         guard view.scene == nil else { return }
-        walls = p.structure.walls; items = p.furniture ?? []; measures = p.measures ?? []
+        walls = p.structure.walls; items = p.shown; measures = p.measures ?? []
         floor = p.structure.floors.first?.transform.columns.3.y ?? -1.4
         var sum = SIMD3<Float>(0, 0, 0)
         for w in walls { sum += SIMD3(w.transform.columns.3.x, floor + 1, w.transform.columns.3.z) }
@@ -1187,6 +1217,7 @@ struct Chip: ButtonStyle {
 }
 struct StudioView: View {
     @Binding var project: Project
+    var startMeasuring = false
     @Environment(\.dismiss) var dismiss
     @StateObject var stage = Stage()
     @State var stick = CGSize.zero
@@ -1206,7 +1237,8 @@ struct StudioView: View {
             VStack(spacing: 12) {
                 HStack {
                     Button("Fertig") {
-                        project.furniture = stage.items; project.measures = stage.measures; dismiss()
+                        let hidden = (project.furniture ?? []).filter { old in !project.shown.contains { $0.id == old.id } }
+                        project.furniture = stage.items + hidden; project.measures = stage.measures; dismiss()
                     }.buttonStyle(Chip())
                     Spacer()
                     Button("Übersicht") { stage.setWalking(false) }.buttonStyle(Chip(active: !stage.walking))
@@ -1217,7 +1249,7 @@ struct StudioView: View {
                 if measuring { measureBar } else if let f = chosen { panel(f) } else { toolbar }
             }.padding().foregroundStyle(ink)
         }
-        .onAppear { stage.load(project) }
+        .onAppear { stage.load(project); if startMeasuring { measuring = true } }
         .onReceive(tick) { _ in stage.step(stick) }
         .fullScreenCover(isPresented: $scanning) { ObjectScanView { lib = library() } }
     }
@@ -1271,6 +1303,34 @@ struct StudioView: View {
                 Text("Höhe \(de(f.lift ?? 0)) m").monospacedDigit()
                 Slider(value: height, in: 0...2.5, step: 0.05)
             }
+            Text(dimensionText(f)).font(.footnote)
+            if f.detected == true { Button("Zu „Meine Möbel“ hinzufügen") { keep(f); lib = library() }.disabled(lib.contains { $0.id == f.id }) }
         }.padding(14).background(sand, in: RoundedRectangle(cornerRadius: 18))
+    }
+}
+
+func keep(_ f: Item) {
+    var item = f; item.detected = nil
+    saveLibrary(library().filter { $0.id != f.id } + [item])
+}
+func germanName(_ c: CapturedRoom.Object.Category) -> String {
+    switch c {
+    case .storage: return "Schrank"
+    case .refrigerator: return "Kühlschrank"
+    case .stove: return "Herd"
+    case .bed: return "Bett"
+    case .sink: return "Spüle"
+    case .washerDryer: return "Waschmaschine"
+    case .toilet: return "WC"
+    case .bathtub: return "Badewanne"
+    case .oven: return "Backofen"
+    case .dishwasher: return "Spülmaschine"
+    case .table: return "Tisch"
+    case .sofa: return "Sofa"
+    case .chair: return "Stuhl"
+    case .fireplace: return "Kamin"
+    case .television: return "Fernseher"
+    case .stairs: return "Treppe"
+    @unknown default: return "Möbel"
     }
 }
