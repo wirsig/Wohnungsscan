@@ -1011,168 +1011,179 @@ func snap(_ f: inout Item, _ walls: [CapturedRoom.Surface]) {
         }
     }
 }
+// MARK: 3D-Studio. wischen = schauen, halten = Möbel nehmen, tippen = auswählen
 final class Stage: NSObject, ObservableObject {
     let view = SCNView()
-    let camera = SCNNode()
+    private let orbit = SCNNode(), walker = SCNNode()   // getrennte Kameras, kein Übersprechen
+    private let look = UIPanGestureRecognizer(), zoom = UIPinchGestureRecognizer()
     @Published var items: [Item] = []
+    @Published var measures: [Measure] = []
     @Published var selected: UUID?
     @Published var walking = false
-    @Published var moving = false { didSet { sync() } }
-    let look = UIPanGestureRecognizer(), zoom = UIPinchGestureRecognizer()
-    var back: Float = 0
-    var walls: [CapturedRoom.Surface] = []
-    var floor: Float = -1.4
-    var yaw: Float = 0.6, pitch: Float = 0.9, distance: Float = 9
-    var center = SIMD3<Float>(0, 0, 0), eye = SIMD3<Float>(0, 0, 0)
-    var dragged: UUID?
-    var zoomFov: CGFloat = 75
-    var grab = SIMD2<Float>(0, 0)
-    var vertical: Bool?
-    @Published var measures: [Measure] = []
     @Published var from: SIMD3<Float>?
     @Published var info = ""
+    private var walls: [CapturedRoom.Surface] = []
+    private var floor: Float = -1.4
+    private var center = SIMD3<Float>(0, 0, 0), eye = SIMD3<Float>(0, 0, 0)
+    private var yaw: Float = 0, pitch: Float = 0
+    private var held: UUID?
+    private var grab = SIMD2<Float>(0, 0)
 
     func load(_ p: Project) {
         guard view.scene == nil else { return }
         walls = p.structure.walls; items = p.furniture ?? []; measures = p.measures ?? []
         floor = p.structure.floors.first?.transform.columns.3.y ?? -1.4
-        let points = walls.map { SIMD3<Float>($0.transform.columns.3.x, floor, $0.transform.columns.3.z) }
-        if !points.isEmpty { center = points.reduce(SIMD3<Float>(0, 0, 0), +) / Float(points.count) }
+        var sum = SIMD3<Float>(0, 0, 0)
+        for w in walls { sum += SIMD3(w.transform.columns.3.x, floor + 1, w.transform.columns.3.z) }
+        if !walls.isEmpty { center = sum / Float(walls.count) }
         eye = SIMD3(p.rooms.first?.x ?? center.x, floor + 1.6, p.rooms.first?.z ?? center.z)
+
         let scene = makeScene(p.structure)
         for f in items { scene.rootNode.addChildNode(furnitureNode(f, floor: floor)) }
-        camera.camera = SCNCamera(); camera.camera?.zNear = 0.05
-        scene.rootNode.addChildNode(camera)
-        view.scene = scene; view.pointOfView = camera; view.autoenablesDefaultLighting = true
+        orbit.camera = SCNCamera()
+        orbit.simdPosition = center + SIMD3(0, 7, 7); orbit.simdLook(at: center)
+        walker.camera = SCNCamera(); walker.camera?.zNear = 0.05; walker.camera?.fieldOfView = 80
+        scene.rootNode.addChildNode(orbit); scene.rootNode.addChildNode(walker)
+        view.scene = scene; view.autoenablesDefaultLighting = true
+        view.pointOfView = orbit
+
         look.maximumNumberOfTouches = 1
-        look.addTarget(self, action: #selector(pan)); zoom.addTarget(self, action: #selector(pinch))
-        view.addGestureRecognizer(look); view.addGestureRecognizer(zoom)
-        view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
-        sync()
+        look.addTarget(self, action: #selector(turn)); zoom.addTarget(self, action: #selector(pinch))
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(carry))
+        hold.minimumPressDuration = 0.3
+        for g in [look, zoom, hold, UITapGestureRecognizer(target: self, action: #selector(tap))] { view.addGestureRecognizer(g) }
+        cameraMode()
     }
-    func aim() {
-        if walking {
-            // Rauszoomen zieht die Kamera nach hinten und oben
-            let behind = SIMD3<Float>(sin(yaw) * back, back * 0.6, cos(yaw) * back)
-            camera.simdPosition = eye + behind
-            camera.eulerAngles = SCNVector3(pitch - min(back * 0.12, 0.6), yaw, 0)
-            camera.camera?.fieldOfView = zoomFov
-        } else {
-            let offset = SIMD3<Float>(cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw))
-            camera.simdPosition = center + offset * distance
-            camera.simdLook(at: center)
-            camera.camera?.fieldOfView = 55
-        }
-    }
-    // Übersicht: dieselbe Kamerasteuerung wie in der 3D-Vorschau
-    func sync() {
-        look.isEnabled = walking || moving
-        zoom.isEnabled = walking
-        view.allowsCameraControl = !walking && !moving
+    // Übersicht nutzt Apples Steuerung wie die 3D-Vorschau, Begehen die eigene
+    private func cameraMode() {
+        look.isEnabled = walking; zoom.isEnabled = walking
+        view.allowsCameraControl = !walking
         view.defaultCameraController.interactionMode = .orbitTurntable
         view.defaultCameraController.target = SCNVector3(center.x, center.y, center.z)
     }
-    func toggleWalk() {
-        walking.toggle(); moving = false; back = 0
-        pitch = walking ? 0 : 0.9
+    func setWalking(_ on: Bool) {
+        walking = on
         view.allowsCameraControl = false
-        view.pointOfView = camera
-        aim(); sync()
+        view.pointOfView = on ? walker : orbit
+        if on { aim() }
+        cameraMode()
+    }
+    private func aim() {
+        walker.simdPosition = eye
+        walker.eulerAngles = SCNVector3(pitch, yaw, 0)
     }
     func step(_ stick: CGSize) {
         guard walking, stick != .zero else { return }
-        let side = Float(stick.width) / 1200, ahead = Float(-stick.height) / 1200
+        let side = Float(stick.width) / 1100, ahead = Float(-stick.height) / 1100
         eye.x += cos(yaw) * side - sin(yaw) * ahead
         eye.z += -sin(yaw) * side - cos(yaw) * ahead
         aim()
     }
-    func piece(at p: CGPoint) -> UUID? {
+    @objc private func turn(_ g: UIPanGestureRecognizer) {
+        let move = g.translation(in: view); g.setTranslation(.zero, in: view)
+        yaw += Float(move.x) * 0.005
+        pitch = min(max(pitch + Float(move.y) * 0.004, -1.1), 1.1)
+        aim()
+    }
+    @objc private func pinch(_ g: UIPinchGestureRecognizer) {
+        let now = walker.camera?.fieldOfView ?? 80
+        walker.camera?.fieldOfView = min(max(now / g.scale, 35), 110)
+        g.scale = 1
+    }
+    private func furniture(at p: CGPoint) -> UUID? {
         for hit in view.hitTest(p, options: [.searchMode: SCNHitTestSearchMode.all.rawValue]) {
             var node: SCNNode? = hit.node
             while let n = node {
-                if let name = n.name, let id = UUID(uuidString: name), items.contains(where: { $0.id == id }) { return id }
+                if let id = UUID(uuidString: n.name ?? ""), items.contains(where: { $0.id == id }) { return id }
                 node = n.parent
             }
         }
         return nil
     }
-    func ground(_ p: CGPoint) -> SIMD2<Float>? {
+    // Schnittpunkt des Fingers mit der Ebene, auf der das Möbel steht
+    private func point(_ p: CGPoint, height: Float) -> SIMD2<Float>? {
         let a = view.unprojectPoint(SCNVector3(Float(p.x), Float(p.y), 0))
         let b = view.unprojectPoint(SCNVector3(Float(p.x), Float(p.y), 1))
-        let t = (floor - a.y) / (b.y - a.y)
-        return t > 0 && t < 1 ? SIMD2(a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t) : nil
+        let t = (height - Float(a.y)) / (Float(b.y) - Float(a.y))
+        guard t > 0, t < 1 else { return nil }
+        return SIMD2(Float(a.x) + (Float(b.x) - Float(a.x)) * t, Float(a.z) + (Float(b.z) - Float(a.z)) * t)
     }
-    func change(_ id: UUID, _ edit: (inout Item) -> Void) {
+    // Ändert Werte und verschiebt nur den vorhandenen Knoten (kein Neuladen des Modells)
+    func update(_ id: UUID, _ edit: (inout Item) -> Void) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         edit(&items[i])
-        view.scene?.rootNode.childNode(withName: id.uuidString, recursively: false)?.removeFromParentNode()
-        view.scene?.rootNode.addChildNode(furnitureNode(items[i], floor: floor))
+        let f = items[i]
+        let node = view.scene?.rootNode.childNode(withName: id.uuidString, recursively: false)
+        node?.position = SCNVector3(f.x, floor + (f.lift ?? 0), f.z)
+        node?.eulerAngles.y = -f.angle
     }
-    @objc func tap(_ g: UITapGestureRecognizer) {
-        if moving { return }
-        selected = piece(at: g.location(in: view))
-    }
-    @objc func pinch(_ g: UIPinchGestureRecognizer) {
-        let change = (1 - Float(g.scale)) * 5
-        g.scale = 1
-        if change > 0 || back > 0 {
-            back = min(max(back + change, 0), 8)
-        } else {
-            zoomFov = min(max(zoomFov + CGFloat(change) * 10, 30), 75)
+    @objc private func carry(_ g: UILongPressGestureRecognizer) {
+        let p = g.location(in: view)
+        switch g.state {
+        case .began:
+            guard let id = furniture(at: p), let f = items.first(where: { $0.id == id }),
+                  let q = point(p, height: floor + (f.lift ?? 0)) else { return }
+            held = id; selected = id; grab = SIMD2(f.x, f.z) - q
+            view.allowsCameraControl = false; look.isEnabled = false
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        case .changed:
+            guard let id = held, let f = items.first(where: { $0.id == id }),
+                  let q = point(p, height: floor + (f.lift ?? 0)) else { return }
+            let target = q + grab
+            if simd_distance(target, SIMD2(f.x, f.z)) < 1.5 { update(id) { $0.x = target.x; $0.z = target.y } }
+        default:
+            if let id = held { update(id) { snap(&$0, walls) } }
+            held = nil; cameraMode()
         }
-        if back > 0 { zoomFov = 75 }
-        aim()
     }
+    @objc private func tap(_ g: UITapGestureRecognizer) { selected = furniture(at: g.location(in: view)) }
     func add(_ template: Item) {
-        var f = template; f.id = UUID()
-        f.x = walking ? eye.x - sin(yaw) * 1.5 : center.x
-        f.z = walking ? eye.z - cos(yaw) * 1.5 : center.z
-        items.append(f); selected = f.id; moving = false
+        var f = template; f.id = UUID(); f.lift = nil
+        f.x = walking ? eye.x - sin(yaw) * 1.8 : center.x
+        f.z = walking ? eye.z - cos(yaw) * 1.8 : center.z
+        items.append(f); selected = f.id
         view.scene?.rootNode.addChildNode(furnitureNode(f, floor: floor))
     }
     func remove(_ id: UUID) {
         view.scene?.rootNode.childNode(withName: id.uuidString, recursively: false)?.removeFromParentNode()
-        items.removeAll { $0.id == id }; selected = nil; moving = false
+        items.removeAll { $0.id == id }; selected = nil
     }
-    // Misst im Modell von der Bildschirmmitte aus
     func measure() {
         let middle = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
-        guard let hit = view.hitTest(middle, options: nil).first else { info = "Ziele auf Wand, Boden oder Möbel."; return }
-        let p = SIMD3<Float>(Float(hit.worldCoordinates.x), Float(hit.worldCoordinates.y), Float(hit.worldCoordinates.z))
-        mark(p)
+        let hits = view.hitTest(middle, options: [.searchMode: SCNHitTestSearchMode.all.rawValue])
+        guard let hit = hits.first(where: { !($0.node.geometry is SCNText) }) else { info = "Ziele auf Wand, Boden oder Möbel."; return }
+        let c = hit.worldCoordinates
+        let p = SIMD3<Float>(Float(c.x), Float(c.y), Float(c.z))
+        sphere(p)
         guard let a = from else { from = p; info = "Jetzt den Endpunkt anpeilen."; return }
-        let m = Measure(name: "Maß \(measures.count + 1)", length: simd_distance(a, p))
-        measures.append(m); from = nil; info = "\(m.name): \(de(m.length)) m"
-        let line = SCNCylinder(radius: 0.008, height: CGFloat(m.length))
+        let length = simd_distance(a, p)
+        let m = Measure(name: "Maß \(measures.count + 1)", length: length)
+        measures.append(m); from = nil; info = "\(m.name): \(de(length)) m"
+        let line = SCNCylinder(radius: 0.008, height: CGFloat(length))
         line.firstMaterial?.diffuse.contents = UIColor.systemTeal
         let n = SCNNode(geometry: line)
         n.simdPosition = (a + p) / 2
-        n.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: simd_normalize(p - a))
+        if length > 0.01 { n.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: simd_normalize(p - a)) }
         view.scene?.rootNode.addChildNode(n)
     }
-    func mark(_ p: SIMD3<Float>) {
+    private func sphere(_ p: SIMD3<Float>) {
         let n = SCNNode(geometry: SCNSphere(radius: 0.025))
         n.geometry?.firstMaterial?.diffuse.contents = UIColor.systemTeal
         n.simdPosition = p; view.scene?.rootNode.addChildNode(n)
-    }
-    @objc func pan(_ g: UIPanGestureRecognizer) {
-        let p = g.location(in: view), move = g.translation(in: view)
-        g.setTranslation(.zero, in: view)
-        if moving, let id = selected {
-            if g.state == .began, let q = ground(p), let f = items.first(where: { $0.id == id }) { grab = SIMD2(f.x, f.z) - q }
-            if g.state == .changed, let q = ground(p) { change(id) { $0.x = q.x + grab.x; $0.z = q.y + grab.y } }
-            if g.state == .ended { change(id) { snap(&$0, walls) } }
-        } else if walking {
-            yaw += Float(move.x) * 0.006
-            pitch = min(max(pitch + Float(move.y) * 0.005, -1.2), 1.2)
-            aim()
-        }
     }
 }
 struct SCNHost: UIViewRepresentable {
     let view: SCNView
     func makeUIView(context: Context) -> SCNView { view }
     func updateUIView(_ v: SCNView, context: Context) {}
+}
+struct Chip: ButtonStyle {
+    var active = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.subheadline.bold()).padding(.horizontal, 16).frame(minHeight: 44)
+            .foregroundStyle(active ? .white : ink).background(active ? ink : sand, in: Capsule())
+            .opacity(configuration.isPressed ? 0.7 : 1)
+    }
 }
 struct StudioView: View {
     @Binding var project: Project
@@ -1183,64 +1194,83 @@ struct StudioView: View {
     @State var scanning = false
     @State var lib = library()
     let tick = Timer.publish(every: 1.0 / 30, on: .main, in: .common).autoconnect()
+    var chosen: Item? { stage.items.first { $0.id == stage.selected } }
+
     var body: some View {
         ZStack {
             SCNHost(view: stage.view).ignoresSafeArea()
-            if measuring { Text("+").font(.system(size: 44)).foregroundStyle(copper).allowsHitTesting(false).frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea() }
-            VStack {
+            if measuring {
+                Image(systemName: "plus").font(.system(size: 34)).foregroundStyle(copper)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea().allowsHitTesting(false)
+            }
+            VStack(spacing: 12) {
                 HStack {
-                    Button("Fertig") { project.furniture = stage.items; project.measures = stage.measures; dismiss() }.padding(10).background(sand, in: Capsule())
+                    Button("Fertig") {
+                        project.furniture = stage.items; project.measures = stage.measures; dismiss()
+                    }.buttonStyle(Chip())
                     Spacer()
-                    Button(stage.walking ? "Übersicht" : "Begehen") { stage.toggleWalk() }.padding(10).background(sand, in: Capsule())
-                }.bold()
+                    Button("Übersicht") { stage.setWalking(false) }.buttonStyle(Chip(active: !stage.walking))
+                    Button("Begehen") { stage.setWalking(true) }.buttonStyle(Chip(active: stage.walking))
+                }
                 Spacer()
-                if stage.walking {
-                    HStack {
-                        Spacer()
-                        Circle().fill(sand.opacity(0.8)).frame(width: 110, height: 110)
-                            .overlay(Circle().fill(ink).frame(width: 44, height: 44).offset(stick))
-                            .gesture(DragGesture().onChanged { g in
-                                stick = CGSize(width: min(max(g.translation.width, -45), 45), height: min(max(g.translation.height, -45), 45))
-                            }.onEnded { _ in stick = .zero })
-                    }
-                }
-                HStack(spacing: 10) {
-                    Menu {
-                        ForEach(lib) { t in Button(t.name) { stage.add(t) } }
-                        Button("Neues Möbel scannen", systemImage: "camera") { scanning = true }
-                    } label: { Text("+ Möbel").padding(12).background(sand, in: Capsule()) }
-                    Button(measuring ? "Messen beenden" : "Messen") { measuring.toggle(); stage.from = nil; stage.info = "" }
-                        .padding(12).background(sand, in: Capsule())
-                }.bold()
-                if measuring {
-                    if !stage.info.isEmpty { Text(stage.info).padding(8).background(sand, in: Capsule()) }
-                    Button(stage.from == nil ? "Startpunkt setzen" : "Endpunkt setzen") { stage.measure() }.buttonStyle(Primary())
-                }
-                if let f = stage.items.first(where: { $0.id == stage.selected }) { panel(f) }
-                else if !stage.items.isEmpty && !measuring { Text("Möbel antippen, dann „Verschieben“").font(.footnote).padding(8).background(sand, in: Capsule()) }
+                if stage.walking { HStack { Spacer(); joystick } }
+                if measuring { measureBar } else if let f = chosen { panel(f) } else { toolbar }
             }.padding().foregroundStyle(ink)
         }
         .onAppear { stage.load(project) }
         .onReceive(tick) { _ in stage.step(stick) }
         .fullScreenCover(isPresented: $scanning) { ObjectScanView { lib = library() } }
     }
-    func panel(_ f: Item) -> some View {
-        let height = Binding<Float>(get: { f.lift ?? 0 }, set: { value in stage.change(f.id) { $0.lift = value } })
-        return VStack {
+    var joystick: some View {
+        Circle().fill(sand.opacity(0.85)).frame(width: 110, height: 110)
+            .overlay(Circle().fill(ink).frame(width: 46, height: 46).offset(stick))
+            .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+                let x = g.location.x - 55, y = g.location.y - 55
+                let k = min(1, 45 / max(hypot(x, y), 1))
+                stick = CGSize(width: x * k, height: y * k)
+            }.onEnded { _ in stick = .zero })
+    }
+    var toolbar: some View {
+        VStack(spacing: 8) {
+            if !stage.items.isEmpty {
+                Text("Möbel gedrückt halten zum Verschieben").font(.footnote).padding(8).background(sand, in: Capsule())
+            }
             HStack {
-                Text(f.name).bold()
+                Menu {
+                    ForEach(lib) { t in Button(t.name) { stage.add(t) } }
+                    Button("Neues Möbel scannen", systemImage: "camera") { scanning = true }
+                } label: { Label("Möbel", systemImage: "plus") }.buttonStyle(Chip())
+                Button { stage.selected = nil; measuring = true } label: { Label("Messen", systemImage: "ruler") }.buttonStyle(Chip())
+            }
+        }
+    }
+    var measureBar: some View {
+        VStack(spacing: 8) {
+            if !stage.info.isEmpty { Text(stage.info).padding(8).background(sand, in: Capsule()) }
+            HStack {
+                Button("Schließen") { measuring = false; stage.from = nil; stage.info = "" }.buttonStyle(Chip())
+                Button(stage.from == nil ? "Start setzen" : "Ende setzen") { stage.measure() }.buttonStyle(Chip(active: true))
+            }
+        }
+    }
+    func panel(_ f: Item) -> some View {
+        let height = Binding<Float>(get: { f.lift ?? 0 }, set: { value in stage.update(f.id) { $0.lift = value } })
+        return VStack(spacing: 10) {
+            HStack {
+                Text(f.name).font(.headline)
                 Spacer()
-                Button("Drehen 15°") { stage.change(f.id) { $0.angle += .pi / 12 } }
+                Button { stage.selected = nil } label: { Image(systemName: "xmark") }.frame(width: 44, height: 44)
+            }
+            HStack {
+                Button("↺ 15°") { stage.update(f.id) { $0.angle -= .pi / 12 } }.buttonStyle(Chip(active: true))
+                Button("↻ 15°") { stage.update(f.id) { $0.angle += .pi / 12 } }.buttonStyle(Chip(active: true))
+                Spacer()
                 Button("Entfernen", role: .destructive) { stage.remove(f.id) }
             }
             HStack {
-                Button(stage.moving ? "✓ Position übernehmen" : "Verschieben") { stage.moving.toggle() }
-                    .buttonStyle(Primary(fill: stage.moving ? copper : ink))
-            }
-            HStack {
-                Text("Höhe \(de(f.lift ?? 0)) m")
+                Text("Höhe \(de(f.lift ?? 0)) m").monospacedDigit()
                 Slider(value: height, in: 0...2.5, step: 0.05)
             }
-        }.padding(12).background(sand, in: RoundedRectangle(cornerRadius: 16))
+        }.padding(14).background(sand, in: RoundedRectangle(cornerRadius: 18))
     }
 }
