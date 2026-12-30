@@ -91,8 +91,6 @@ func drawPlan(_ walls: [CapturedRoom.Surface], _ doors: [CapturedRoom.Surface], 
     stroke(doors, .brown, 1.5)
     stroke(windows, .white, 5)
     stroke(windows, .systemBlue, 2)
-    let font: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 8, weight: .semibold),
-        .foregroundColor: UIColor.darkGray, .backgroundColor: UIColor.white]
     for f in items {
         let u = SIMD2<Float>(cos(f.angle), sin(f.angle)) * (f.w / 2), v = SIMD2<Float>(-sin(f.angle), cos(f.angle)) * (f.d / 2)
         let m = SIMD2<Float>(f.x, f.z)
@@ -136,9 +134,9 @@ func drawPlan(_ walls: [CapturedRoom.Surface], _ doors: [CapturedRoom.Surface], 
     }
 }
 let copperUI = UIColor(copper)
-func planImage(_ p: Project) -> UIImage {
+func planImage(_ p: Project, scale: CGFloat = 4) -> UIImage {
     let r = CGRect(x: 0, y: 0, width: 360, height: 360)
-    let format = UIGraphicsImageRendererFormat(); format.scale = 5
+    let format = UIGraphicsImageRendererFormat(); format.scale = scale
     return UIGraphicsImageRenderer(size: r.size, format: format).image { _ in
         UIColor.white.setFill(); UIRectFill(r)
         let s = p.structure
@@ -148,7 +146,8 @@ func planImage(_ p: Project) -> UIImage {
 // Tippposition im 360er-Plan zurück in Raumkoordinaten
 func worldPoint(_ p: Project, _ at: CGPoint) -> SIMD2<Float>? {
     var result: SIMD2<Float>?
-    _ = UIGraphicsImageRenderer(size: CGSize(width: 360, height: 360)).image { _ in
+    let format = UIGraphicsImageRendererFormat(); format.scale = 1
+    _ = UIGraphicsImageRenderer(size: CGSize(width: 360, height: 360), format: format).image { _ in
         let s = p.structure
         result = drawPlan(s.walls, [], [], in: CGRect(x: 0, y: 0, width: 360, height: 360))?(at)
     }
@@ -352,7 +351,7 @@ struct HomeView: View {
                     ForEach(projects) { p in
                         NavigationLink(value: p.id) {
                             HStack(spacing: 14) {
-                                Image(uiImage: planImage(p)).resizable().frame(width: 72, height: 72)
+                                Image(uiImage: planImage(p, scale: 0.6)).resizable().frame(width: 72, height: 72)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(p.title).font(.headline)
                                     Text("\(p.rooms.count) Räume · \(p.date.formatted(date: .numeric, time: .omitted))").font(.caption)
@@ -498,7 +497,6 @@ struct DetailView: View {
     @State var plan: UIImage?
     @State var scene: SCNScene?
     @State var sheet: String?
-    @State var choosing = false
     @State var failure: String?
     // Jedes erkannte Objekt wird genau einmal übernommen, Gelöschtes bleibt gelöscht
     func importObjects() {
@@ -513,7 +511,10 @@ struct DetailView: View {
             item.x = t.columns.3.x; item.z = t.columns.3.z
             item.angle = atan2(t.columns.0.z, t.columns.0.x)
             item.lift = max(0, t.columns.3.y - size.y / 2 - floor)
-            project.furniture = (project.furniture ?? []) + [item]
+            let double = (project.furniture ?? []).contains {
+                $0.detected == true && $0.name == item.name && hypot($0.x - item.x, $0.z - item.z) < 0.3
+            }
+            if !double { project.furniture = (project.furniture ?? []) + [item] }
         }
         project.seen = Array(seen) + fresh.map(\.identifier)
         store()
@@ -557,7 +558,7 @@ struct DetailView: View {
                 if threeD { Button("In 3D einrichten und begehen") { sheet = "studio" }.buttonStyle(Primary()) }
                 HStack(spacing: 10) {
                     tile("Einrichten", "sofa") { sheet = "plan" }
-                    tile("Messen", "ruler") { choosing = true }
+                    tile("Messen", "ruler") { sheet = "measure" }
                     tile("Notizen", "camera") { sheet = "notes" }
                 }
                 VStack(spacing: 12) {
@@ -593,16 +594,13 @@ struct DetailView: View {
             project = loadProjects().first { $0.id == project.id } ?? project; importObjects(); refresh()
         }) { ScanView(title: project.title, old: project) { _ in } }
         .fullScreenCover(isPresented: Binding(get: { sheet == "plan" }, set: { if !$0 { sheet = nil } }), onDismiss: { store(); refresh() }) { PlannerView(project: $project) }
-        .fullScreenCover(isPresented: Binding(get: { sheet == "ar" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { MeasureView(project: $project) }
-        .fullScreenCover(isPresented: Binding(get: { sheet == "studio" || sheet == "measure" }, set: { if !$0 { sheet = nil } }), onDismiss: { store(); refresh() }) { StudioView(project: $project, startMeasuring: sheet == "measure") }
+        .fullScreenCover(isPresented: Binding(get: { sheet == "studio" || sheet == "measure" }, set: { if !$0 { sheet = nil } }), onDismiss: { store(); refresh() }) {
+            StudioView(project: $project, startMeasuring: sheet == "measure")
+        }
         .sheet(isPresented: Binding(get: { sheet == "notes" }, set: { if !$0 { sheet = nil } }), onDismiss: store) { NotesView(project: $project) }
         .alert("Hinweis", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") {}
         } message: { Text(failure ?? "") }
-        .confirmationDialog("Wie möchtest du messen?", isPresented: $choosing, titleVisibility: .visible) {
-            Button("Im 3D-Modell") { sheet = "measure" }
-            if hasMap { Button("Mit Kamera, nur vor Ort") { sheet = "ar" } }
-        } message: { Text("Die Kamera funktioniert nur in der gescannten Wohnung.") }
         .confirmationDialog("Objekt endgültig löschen?", isPresented: $deleting) {
             Button("Löschen", role: .destructive) {
                 for e in ["json", "pdf", "usdz", "map"] { try? FileManager.default.removeItem(at: project.url(e)) }
@@ -675,7 +673,7 @@ struct NotesView: View {
 // MARK: Möbel, Markierungen, Maße
 struct Item: Codable, Identifiable { var id = UUID(); var name: String; var w: Float; var d: Float; var h: Float; var x: Float = 0; var z: Float = 0; var angle: Float = 0; var model: String? = nil; var lift: Float? = nil; var detected: Bool? = nil }
 struct Mark: Codable, Identifiable { var id = UUID(); var kind: String; var x: Float; var y: Float; var z: Float }
-struct Measure: Codable, Identifiable { var id = UUID(); var name: String; var length: Float }
+struct Measure: Codable, Identifiable { var id = UUID(); var name: String; var length: Float; var a: [Float]? = nil; var b: [Float]? = nil }
 func library() -> [Item] {
     if let d = UserDefaults.standard.data(forKey: "lib"), let l = try? JSONDecoder().decode([Item].self, from: d) { return l }
     return [Item(name: "Sofa", w: 2.2, d: 0.95, h: 0.85), Item(name: "Bett", w: 1.6, d: 2.0, h: 0.5), Item(name: "Schrank", w: 2.0, d: 0.6, h: 2.2),
@@ -751,7 +749,7 @@ struct PlannerView: View {
         VStack(spacing: 8) {
             HStack { Text("Einrichten").font(.title2.bold()); Spacer(); Button("Fertig") { dismiss() }.bold() }
             ZStack {
-                Image(uiImage: planImage(bare)).resizable()
+                Image(uiImage: planImage(bare, scale: 2)).resizable()
                 ForEach(project.shown) { f in
                     piece(f, o: o, ux: ux, uy: uy, k: k)
                 }
@@ -841,82 +839,6 @@ struct PlannerView: View {
         }
     }
 }
-// MARK: Messen und Markieren in AR
-struct MeasureView: View {
-    @Binding var project: Project
-    @Environment(\.dismiss) var dismiss
-    @State var view = ARSCNView()
-    @State var ready = false
-    @State var seconds = 0
-    @State var start: SIMD3<Float>?
-    @State var info = "Richte die Kamera auf einen gescannten Raum."
-    let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-    func target() -> SIMD3<Float>? {
-        guard let frame = view.session.currentFrame else { return nil }
-        let q = frame.raycastQuery(from: CGPoint(x: 0.5, y: 0.5), allowing: .estimatedPlane, alignment: .any)
-        guard let c = view.session.raycast(q).first?.worldTransform.columns.3 else { info = "Keine Fläche erkannt, geh etwas näher."; return nil }
-        return SIMD3(c.x, c.y, c.z)
-    }
-    func dot(_ p: SIMD3<Float>) {
-        let n = SCNNode(geometry: SCNSphere(radius: 0.015))
-        n.geometry?.firstMaterial?.diffuse.contents = UIColor.systemTeal
-        n.simdPosition = p; view.scene.rootNode.addChildNode(n)
-    }
-    var body: some View {
-        ZStack {
-            ARHost(view: view).ignoresSafeArea()
-            Text("+").font(.system(size: 44)).foregroundStyle(.white)
-            VStack {
-                HStack { Button("Fertig") { view.session.pause(); dismiss() }.bold(); Spacer() }
-                Text(info).padding(8).background(sand, in: Capsule())
-                Spacer()
-                if ready {
-                    Button(start == nil ? "Maßband: Start setzen" : "Ende setzen") {
-                        guard let p = target() else { return }
-                        dot(p)
-                        if let a = start {
-                            let m = Measure(name: "Maß \((project.measures?.count ?? 0) + 1)", length: simd_distance(a, p))
-                            project.measures = (project.measures ?? []) + [m]
-                            info = "\(m.name): \(de(m.length)) m"; start = nil
-                        } else { start = p }
-                    }.buttonStyle(Primary())
-                    ScrollView(.horizontal) {
-                        HStack {
-                            ForEach(["Steckdose", "Schalter", "Wasser", "Abfluss", "Herdanschluss"], id: \.self) { kind in
-                                Button(kind) {
-                                    guard let p = target() else { return }
-                                    dot(p)
-                                    project.marks = (project.marks ?? []) + [Mark(kind: kind, x: p.x, y: p.y, z: p.z)]
-                                    info = "\(kind) gespeichert"
-                                }.padding(10).background(sand, in: Capsule())
-                            }
-                        }
-                    }
-                    Button("Letzte Markierung löschen") { _ = project.marks?.popLast() }.foregroundStyle(.white)
-                }
-            }.padding().foregroundStyle(ink)
-        }
-        .onAppear {
-            guard let data = try? Data(contentsOf: project.url("map")),
-                  let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data) else { info = "Keine Raumkarte vorhanden."; return }
-            let config = ARWorldTrackingConfiguration()
-            config.initialWorldMap = map; config.planeDetection = [.horizontal, .vertical]
-            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { config.sceneReconstruction = .mesh }
-            view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
-        }
-        .modifier(CameraGuard())
-        .onReceive(tick) { _ in
-            if !ready { seconds += 1; if seconds == 30 { info = "Nicht erkannt: Licht an und dort starten, wo du gescannt hast." } }
-            if !ready, case .normal? = view.session.currentFrame?.camera.trackingState { ready = true; info = "Zielen und Knopf antippen." }
-        }
-    }
-}
-struct ARHost: UIViewRepresentable {
-    let view: ARSCNView
-    func makeUIView(context: Context) -> ARSCNView { view }
-    func updateUIView(_ v: ARSCNView, context: Context) {}
-}
-
 func furnitureNode(_ f: Item, floor: Float) -> SCNNode {
     let holder = SCNNode(); holder.name = f.id.uuidString
     if let file = f.model, let loaded = try? SCNScene(url: URL.documentsDirectory.appending(path: file)) {
@@ -971,8 +893,8 @@ func restore(_ url: URL) throws -> Int {
     for (file, data) in backup.models ?? [:] {
         try data.write(to: URL.documentsDirectory.appending(path: URL(filePath: file).lastPathComponent))
     }
-    let known = library()
-    let extra = backup.library.filter { item in !known.contains { $0.name == item.name } }
+    let known = UserDefaults.standard.data(forKey: "lib") == nil ? [] : library()
+    let extra = backup.library.filter { item in !known.contains { $0.id == item.id } }
     UserDefaults.standard.set(try JSONEncoder().encode(known + extra), forKey: "lib")
     return count
 }
@@ -1051,6 +973,11 @@ final class Stage: NSObject, ObservableObject {
     @Published var selected: UUID?
     @Published var walking = false
     @Published var from: SIMD3<Float>?
+    @Published var tool: String?          // "Messen" oder Art der Markierung
+    @Published var marks: [Mark] = []
+    @Published var chosenMark: UUID?
+    private let overlay = SCNNode()
+    private var end: (id: UUID, first: Bool)?
     @Published var info = ""
     private var walls: [CapturedRoom.Surface] = []
     private var floor: Float = -1.4
@@ -1061,7 +988,7 @@ final class Stage: NSObject, ObservableObject {
 
     func load(_ p: Project) {
         guard view.scene == nil else { return }
-        walls = p.structure.walls; items = p.shown; measures = p.measures ?? []
+        walls = p.structure.walls; items = p.shown; measures = p.measures ?? []; marks = p.marks ?? []
         floor = p.structure.floors.first?.transform.columns.3.y ?? -1.4
         var sum = SIMD3<Float>(0, 0, 0)
         for w in walls { sum += SIMD3(w.transform.columns.3.x, floor + 1, w.transform.columns.3.z) }
@@ -1076,6 +1003,7 @@ final class Stage: NSObject, ObservableObject {
         scene.rootNode.addChildNode(orbit); scene.rootNode.addChildNode(walker)
         view.scene = scene; view.autoenablesDefaultLighting = true
         view.pointOfView = orbit
+        scene.rootNode.addChildNode(overlay); redraw()
 
         look.maximumNumberOfTouches = 1
         look.addTarget(self, action: #selector(turn)); zoom.addTarget(self, action: #selector(pinch))
@@ -1151,22 +1079,132 @@ final class Stage: NSObject, ObservableObject {
         let p = g.location(in: view)
         switch g.state {
         case .began:
-            guard let id = furniture(at: p), let f = items.first(where: { $0.id == id }),
-                  let q = point(p, height: floor + (f.lift ?? 0)) else { return }
-            held = id; selected = id; grab = SIMD2(f.x, f.z) - q
+            if tool == "Messen" {
+                guard let found = endpoint(near: p) else { return }
+                end = found
+            } else {
+                guard tool == nil, let id = furniture(at: p), let f = items.first(where: { $0.id == id }),
+                      let q = point(p, height: floor + (f.lift ?? 0)) else { return }
+                held = id; selected = id; grab = SIMD2(f.x, f.z) - q
+            }
             view.allowsCameraControl = false; look.isEnabled = false
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         case .changed:
+            if let end, let target = surface(p), let i = measures.firstIndex(where: { $0.id == end.id }) {
+                let value = [target.x, target.y, target.z]
+                if end.first { measures[i].a = value } else { measures[i].b = value }
+                if let a = vector(measures[i].a), let b = vector(measures[i].b) { measures[i].length = simd_distance(a, b) }
+                redraw()
+            }
             guard let id = held, let f = items.first(where: { $0.id == id }),
                   let q = point(p, height: floor + (f.lift ?? 0)) else { return }
             let target = q + grab
             if simd_distance(target, SIMD2(f.x, f.z)) < 1.5 { update(id) { $0.x = target.x; $0.z = target.y } }
         default:
             if let id = held { update(id) { snap(&$0, walls) } }
-            held = nil; cameraMode()
+            held = nil; end = nil; cameraMode()
         }
     }
-    @objc private func tap(_ g: UITapGestureRecognizer) { selected = furniture(at: g.location(in: view)) }
+    @objc private func tap(_ g: UITapGestureRecognizer) {
+        let p = g.location(in: view)
+        guard let tool else { selected = furniture(at: p); return }
+        if tool != "Messen", let near = marks.first(where: { screenDistance(SIMD3($0.x, $0.y, $0.z), p) < 30 }) {
+            chosenMark = near.id; redraw(); return
+        }
+        guard let hit = surface(p) else { info = "Tippe auf Wand, Boden oder Möbel."; return }
+        if tool != "Messen" {
+            marks.append(Mark(kind: tool, x: hit.x, y: hit.y, z: hit.z))
+            info = "\(tool) gesetzt, Höhe \(de(hit.y - floor)) m"
+        } else if let a = from {
+            let length = simd_distance(a, hit)
+            measures.append(Measure(name: "Maß \(measures.count + 1)", length: length, a: [a.x, a.y, a.z], b: [hit.x, hit.y, hit.z]))
+            from = nil; info = "\(de(length)) m. Punkte halten, um sie zu ziehen."
+        } else {
+            from = hit; info = "Jetzt den Endpunkt antippen."
+        }
+        redraw()
+    }
+    private func vector(_ v: [Float]?) -> SIMD3<Float>? {
+        guard let v, v.count == 3 else { return nil }
+        return SIMD3(v[0], v[1], v[2])
+    }
+    private func screenDistance(_ w: SIMD3<Float>, _ p: CGPoint) -> CGFloat {
+        let s = view.projectPoint(SCNVector3(w.x, w.y, w.z))
+        return hypot(CGFloat(s.x) - p.x, CGFloat(s.y) - p.y)
+    }
+    private func endpoint(near p: CGPoint) -> (id: UUID, first: Bool)? {
+        for m in measures {
+            if let a = vector(m.a), screenDistance(a, p) < 40 { return (m.id, true) }
+            if let b = vector(m.b), screenDistance(b, p) < 40 { return (m.id, false) }
+        }
+        return nil
+    }
+    // Ecken von Wänden und Möbeln zum Einrasten
+    private func corners() -> [SIMD3<Float>] {
+        var result: [SIMD3<Float>] = []
+        for w in walls {
+            for x in [-w.dimensions.x / 2, w.dimensions.x / 2] {
+                for y in [-w.dimensions.y / 2, w.dimensions.y / 2] {
+                    let c = w.transform * SIMD4<Float>(x, y, 0, 1)
+                    result.append(SIMD3(c.x, c.y, c.z))
+                }
+            }
+        }
+        for f in items {
+            let u = SIMD2<Float>(cos(f.angle), sin(f.angle)) * (f.w / 2), v = SIMD2<Float>(-sin(f.angle), cos(f.angle)) * (f.d / 2)
+            let low: Float = floor + (f.lift ?? 0)
+            for q in [u + v, u - v, v - u, -u - v] {
+                result.append(SIMD3(f.x + q.x, low, f.z + q.y))
+                result.append(SIMD3(f.x + q.x, low + f.h, f.z + q.y))
+            }
+        }
+        return result
+    }
+    private func surface(_ p: CGPoint) -> SIMD3<Float>? {
+        let hits = view.hitTest(p, options: [.searchMode: SCNHitTestSearchMode.all.rawValue])
+        guard let hit = hits.first(where: { $0.node.parent !== overlay && !($0.node.geometry is SCNText) }) else { return nil }
+        let c = hit.worldCoordinates
+        let point = SIMD3<Float>(Float(c.x), Float(c.y), Float(c.z))
+        let near = corners().min { simd_distance($0, point) < simd_distance($1, point) }
+        if let near, simd_distance(near, point) < 0.12 { return near }
+        return point
+    }
+    func redraw() {
+        overlay.childNodes.forEach { $0.removeFromParentNode() }
+        func ball(_ p: SIMD3<Float>, _ color: UIColor, _ radius: CGFloat = 0.04) {
+            let n = SCNNode(geometry: SCNSphere(radius: radius))
+            n.geometry?.firstMaterial?.diffuse.contents = color
+            n.simdPosition = p; overlay.addChildNode(n)
+        }
+        func caption(_ text: String, _ p: SIMD3<Float>) {
+            let t = SCNText(string: text, extrusionDepth: 0)
+            t.font = .boldSystemFont(ofSize: 14); t.firstMaterial?.diffuse.contents = UIColor.systemTeal
+            let n = SCNNode(geometry: t)
+            n.scale = SCNVector3(0.01, 0.01, 0.01); n.simdPosition = p + SIMD3(0, 0.05, 0)
+            n.constraints = [SCNBillboardConstraint()]; overlay.addChildNode(n)
+        }
+        for m in measures {
+            guard let a = vector(m.a), let b = vector(m.b), m.length > 0.01 else { continue }
+            ball(a, .systemTeal); ball(b, .systemTeal)
+            let line = SCNCylinder(radius: 0.01, height: CGFloat(m.length))
+            line.firstMaterial?.diffuse.contents = UIColor.systemTeal
+            let n = SCNNode(geometry: line)
+            n.simdPosition = (a + b) / 2
+            n.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: simd_normalize(b - a))
+            overlay.addChildNode(n)
+            caption("\(de(m.length)) m", (a + b) / 2)
+        }
+        if let from { ball(from, .systemTeal) }
+        for m in marks {
+            let p = SIMD3<Float>(m.x, m.y, m.z)
+            ball(p, m.id == chosenMark ? .systemRed : .systemOrange, 0.06); caption(m.kind, p)
+        }
+    }
+    func topView() {
+        setWalking(false)
+        orbit.simdPosition = center + SIMD3(0, 12, 0.01); orbit.simdLook(at: center)
+        view.pointOfView = orbit
+    }
     func add(_ template: Item) {
         var f = template; f.id = UUID(); f.lift = nil
         f.x = walking ? eye.x - sin(yaw) * 1.8 : center.x
@@ -1177,29 +1215,6 @@ final class Stage: NSObject, ObservableObject {
     func remove(_ id: UUID) {
         view.scene?.rootNode.childNode(withName: id.uuidString, recursively: false)?.removeFromParentNode()
         items.removeAll { $0.id == id }; selected = nil
-    }
-    func measure() {
-        let middle = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
-        let hits = view.hitTest(middle, options: [.searchMode: SCNHitTestSearchMode.all.rawValue])
-        guard let hit = hits.first(where: { !($0.node.geometry is SCNText) }) else { info = "Ziele auf Wand, Boden oder Möbel."; return }
-        let c = hit.worldCoordinates
-        let p = SIMD3<Float>(Float(c.x), Float(c.y), Float(c.z))
-        sphere(p)
-        guard let a = from else { from = p; info = "Jetzt den Endpunkt anpeilen."; return }
-        let length = simd_distance(a, p)
-        let m = Measure(name: "Maß \(measures.count + 1)", length: length)
-        measures.append(m); from = nil; info = "\(m.name): \(de(length)) m"
-        let line = SCNCylinder(radius: 0.008, height: CGFloat(length))
-        line.firstMaterial?.diffuse.contents = UIColor.systemTeal
-        let n = SCNNode(geometry: line)
-        n.simdPosition = (a + p) / 2
-        if length > 0.01 { n.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: simd_normalize(p - a)) }
-        view.scene?.rootNode.addChildNode(n)
-    }
-    private func sphere(_ p: SIMD3<Float>) {
-        let n = SCNNode(geometry: SCNSphere(radius: 0.025))
-        n.geometry?.firstMaterial?.diffuse.contents = UIColor.systemTeal
-        n.simdPosition = p; view.scene?.rootNode.addChildNode(n)
     }
 }
 struct SCNHost: UIViewRepresentable {
@@ -1218,10 +1233,10 @@ struct Chip: ButtonStyle {
 struct StudioView: View {
     @Binding var project: Project
     var startMeasuring = false
+    @State var listing = false
     @Environment(\.dismiss) var dismiss
     @StateObject var stage = Stage()
     @State var stick = CGSize.zero
-    @State var measuring = false
     @State var scanning = false
     @State var lib = library()
     let tick = Timer.publish(every: 1.0 / 30, on: .main, in: .common).autoconnect()
@@ -1230,28 +1245,26 @@ struct StudioView: View {
     var body: some View {
         ZStack {
             SCNHost(view: stage.view).ignoresSafeArea()
-            if measuring {
-                Image(systemName: "plus").font(.system(size: 34)).foregroundStyle(copper)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea().allowsHitTesting(false)
-            }
             VStack(spacing: 12) {
                 HStack {
                     Button("Fertig") {
                         let hidden = (project.furniture ?? []).filter { old in !project.shown.contains { $0.id == old.id } }
-                        project.furniture = stage.items + hidden; project.measures = stage.measures; dismiss()
+                        project.furniture = stage.items + hidden; project.measures = stage.measures; project.marks = stage.marks; dismiss()
                     }.buttonStyle(Chip())
                     Spacer()
                     Button("Übersicht") { stage.setWalking(false) }.buttonStyle(Chip(active: !stage.walking))
+                    Button("Oben") { stage.topView() }.buttonStyle(Chip())
                     Button("Begehen") { stage.setWalking(true) }.buttonStyle(Chip(active: stage.walking))
                 }
                 Spacer()
                 if stage.walking { HStack { Spacer(); joystick } }
-                if measuring { measureBar } else if let f = chosen { panel(f) } else { toolbar }
+                if stage.tool != nil { toolPanel } else if let f = chosen { panel(f) } else { toolbar }
             }.padding().foregroundStyle(ink)
         }
-        .onAppear { stage.load(project); if startMeasuring { measuring = true } }
+        .onAppear { stage.load(project); if startMeasuring { stage.tool = "Messen" } }
         .onReceive(tick) { _ in stage.step(stick) }
         .fullScreenCover(isPresented: $scanning) { ObjectScanView { lib = library() } }
+        .sheet(isPresented: $listing, onDismiss: { stage.redraw() }) { MeasureList(stage: stage).presentationDetents([.medium, .large]) }
     }
     var joystick: some View {
         Circle().fill(sand.opacity(0.85)).frame(width: 110, height: 110)
@@ -1272,16 +1285,27 @@ struct StudioView: View {
                     ForEach(lib) { t in Button(t.name) { stage.add(t) } }
                     Button("Neues Möbel scannen", systemImage: "camera") { scanning = true }
                 } label: { Label("Möbel", systemImage: "plus") }.buttonStyle(Chip())
-                Button { stage.selected = nil; measuring = true } label: { Label("Messen", systemImage: "ruler") }.buttonStyle(Chip())
+                Button { stage.selected = nil; stage.tool = "Messen" } label: { Label("Messen", systemImage: "ruler") }.buttonStyle(Chip())
+                Menu {
+                    ForEach(["Steckdose", "Schalter", "Wasser", "Abfluss", "Herdanschluss"], id: \.self) { kind in
+                        Button(kind) { stage.selected = nil; stage.tool = kind; stage.info = "Tippe auf die Stelle: \(kind)" }
+                    }
+                } label: { Label("Anschluss", systemImage: "powerplug") }.buttonStyle(Chip())
             }
         }
     }
-    var measureBar: some View {
+    var toolPanel: some View {
         VStack(spacing: 8) {
-            if !stage.info.isEmpty { Text(stage.info).padding(8).background(sand, in: Capsule()) }
+            Text(stage.info.isEmpty ? "Tippe Start und Ende an." : stage.info).padding(8).background(sand, in: Capsule())
             HStack {
-                Button("Schließen") { measuring = false; stage.from = nil; stage.info = "" }.buttonStyle(Chip())
-                Button(stage.from == nil ? "Start setzen" : "Ende setzen") { stage.measure() }.buttonStyle(Chip(active: true))
+                Button("Schließen") {
+                    stage.tool = nil; stage.from = nil; stage.info = ""; stage.chosenMark = nil; stage.redraw()
+                }.buttonStyle(Chip())
+                Button("Liste") { listing = true }.buttonStyle(Chip())
+                if let id = stage.chosenMark {
+                    Button("Markierung löschen") { stage.marks.removeAll { $0.id == id }; stage.chosenMark = nil; stage.redraw() }
+                        .buttonStyle(Chip(active: true))
+                }
             }
         }
     }
@@ -1332,5 +1356,28 @@ func germanName(_ c: CapturedRoom.Object.Category) -> String {
     case .television: return "Fernseher"
     case .stairs: return "Treppe"
     @unknown default: return "Möbel"
+    }
+}
+struct MeasureList: View {
+    @ObservedObject var stage: Stage
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                Text("Maße und Anschlüsse").font(.headline)
+                ForEach($stage.measures) { $m in
+                    HStack {
+                        TextField("Name", text: $m.name).textFieldStyle(.roundedBorder)
+                        Text("\(de(m.length)) m").monospacedDigit()
+                        Button("Löschen", role: .destructive) { stage.measures.removeAll { $0.id == m.id } }
+                    }
+                }
+                ForEach(stage.marks) { m in
+                    HStack {
+                        Text(m.kind); Spacer()
+                        Button("Löschen", role: .destructive) { stage.marks.removeAll { $0.id == m.id } }
+                    }
+                }
+            }.padding(16)
+        }.background(sand).foregroundStyle(ink)
     }
 }

@@ -9,7 +9,7 @@ iPhone-App, um eine Wohnung bei der Besichtigung zu scannen und danach die Einri
 - Räume per LiDAR scannen, benennen und später ergänzen
 - 2D-Grundriss und 3D-Ansicht mit Maßen
 - Möbel platzieren, mit Warnungen und Transport-Check
-- AR-Maßband sowie Markierungen für Steckdosen, Schalter und Anschlüsse
+- Messen im 3D-Modell sowie Markierungen für Steckdosen, Schalter und Anschlüsse
 - Notizen mit Fotos, Bedarfsrechner
 - PDF- und USDZ-Export, Datensicherung
 
